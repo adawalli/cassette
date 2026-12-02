@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/adawalli/cassette/compare/v1.0.0...v1.0.1) (2026-12-02)
+
+
+### Miscellaneous Chores
+
+* release 1.0.1 ([2cd7943](https://github.com/adawalli/cassette/commit/2cd79432a5682ca847faab28b6686cc2c8aace58))
+
 ## [1.0.0](https://github.com/adawalli/cassette/compare/v0.7.0...v1.0.0) (2026-10-25)
 
 
