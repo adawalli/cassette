@@ -26,6 +26,7 @@ const savedState = z.object({
     z.union([
       z.literal("done"),
       z.literal("old"),
+      z.object({ retryVersion: z.string() }),
       z.object({
         file: z.string().regex(/^\d{4}[/\\]\d\d-\d\d[/\\][\p{L}\p{M}\p{N} ._-]+\.granola\.json$/u),
       }),
@@ -42,11 +43,13 @@ export type GranolaDeps = {
 export type GranolaJob = { id: string; complete: () => Promise<void> };
 type Enqueue = (file: string, job: GranolaJob) => void;
 
+export class GranolaStateError extends Error {}
+
 async function loadState(file: string, now: number): Promise<State> {
   try {
     return savedState.parse(JSON.parse(await readFile(file, "utf8")));
   } catch (error) {
-    if (!isEnoent(error)) throw new Error(`Cannot read Granola sync state: ${file}`);
+    if (!isEnoent(error)) throw new GranolaStateError(`Cannot read Granola sync state: ${file}`);
     // Fix the first import boundary even if the very first request fails.
     const initial = { since: now - 7 * DAY, notes: {} };
     await writeAtomic(file, JSON.stringify(initial));
@@ -99,16 +102,19 @@ export async function createGranolaSync(
   }
 
   async function recover() {
+    let changed = false;
     for (const [id, entry] of Object.entries(state.notes)) {
-      if (typeof entry === "string") continue;
+      if (typeof entry === "string" || !("file" in entry)) continue;
       const source = path.join(root, entry.file);
       if (await exists(source)) schedule(id, source);
       else {
         // A crash between reserving the name and publishing the source.
         delete state.notes[id];
         state.lastFullScan = undefined;
+        changed = true;
       }
     }
+    if (changed) await save();
   }
 
   function owned(note: GranolaNote) {
@@ -130,7 +136,7 @@ export async function createGranolaSync(
     signal.throwIfAborted();
     const relative = await archivePath(config, when, note.title, id);
     const source = path.join(root, relative);
-    // Make the recovery path durable before a watcher or restart can see the file.
+    // Persist the recovery path before publishing the archive.
     state.notes[id] = { file: relative };
     try {
       await save();
@@ -151,28 +157,38 @@ export async function createGranolaSync(
     // created in advance or summarized late may have an older timestamp.
     const full = state.lastFullScan === undefined || started - state.lastFullScan >= DAY;
     const after = full || !state.lastSync ? undefined : state.lastSync - 60_000;
-    let incomplete = false;
-    for await (const note of client.listNotes(after, signal)) {
-      signal.throwIfAborted();
-      if (!owned(note) || state.notes[note.id]) continue;
-      try {
-        await importNote(note.id, signal);
-      } catch (error) {
+    try {
+      for await (const note of client.listNotes(after, signal)) {
         signal.throwIfAborted();
-        if (error instanceof GranolaHttpError && [401, 403, 429].includes(error.status))
-          throw error;
-        // Keep the old checkpoint, but don't let one unavailable transcript
-        // prevent other meetings from being imported.
-        incomplete = true;
-        logger.warn(`[granola] will retry ${note.id}: ${errorMessage(error)}`);
+        if (!owned(note)) continue;
+        const entry = state.notes[note.id];
+        if (
+          entry &&
+          (typeof entry === "string" ||
+            "file" in entry ||
+            (!full && entry.retryVersion === note.updated_at))
+        )
+          continue;
+        try {
+          await importNote(note.id, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error instanceof GranolaHttpError && [401, 403, 429].includes(error.status))
+            throw error;
+          // A typed-only note can stay empty forever. Retry on edits or the daily
+          // scan, even if Granola never updates the note timestamp.
+          state.notes[note.id] = { retryVersion: note.updated_at };
+          logger.warn(`[granola] will retry ${note.id}: ${errorMessage(error)}`);
+        }
       }
-    }
-    signal.throwIfAborted();
-    if (!incomplete) {
+      signal.throwIfAborted();
       state.lastSync = started;
       if (full) state.lastFullScan = started;
+    } finally {
+      // Preserve classifications on cancellation or list failure. Only a
+      // complete traversal above can advance the checkpoints.
+      await save();
     }
-    await save();
   }
 
   return { recover, poll };

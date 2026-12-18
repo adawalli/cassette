@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { logger } from "./logger";
 
 export const SUPPORTED_EXTENSIONS = new Set([".json", ".vtt"]);
 export const GRANOLA_SUFFIX = ".granola.json";
@@ -45,6 +46,7 @@ export async function writeAtomic(file: string, contents: string): Promise<void>
   try {
     try {
       await handle.writeFile(contents);
+      await handle.sync();
     } finally {
       await handle.close();
     }
@@ -53,6 +55,31 @@ export async function writeAtomic(file: string, contents: string): Promise<void>
     await unlink(temp).catch(() => {});
     throw error;
   }
+  // The rename has already published the file. A directory sync failure
+  // cannot be treated as a failed publish without risking a second import.
+  if (process.platform !== "win32") {
+    try {
+      const directory = await open(dir, "r");
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
+    } catch (error) {
+      logger.warn(`Directory sync failed after publishing ${file}: ${errorMessage(error)}`);
+    }
+  }
+}
+
+export function truncateUtf8(value: string, limit: number): string {
+  let bytes = 0;
+  let length = 0;
+  for (const char of value) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > limit) break;
+    length += char.length;
+  }
+  return value.slice(0, length);
 }
 
 export function expandTilde(p: string): string {

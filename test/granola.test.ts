@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, rename, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createGranolaSync, startGranolaPolling, type GranolaJob } from "../src/granola";
@@ -154,7 +154,7 @@ describe("Granola synchronization", () => {
     expect(f.jobs.length).toBe(4);
   });
 
-  test("keeps the checkpoint on failed pages and empty results, without blocking other notes", async () => {
+  test("advances past unavailable notes and retries on changes or the daily scan", async () => {
     const f = await fixture();
     f.notes.push(note("not_empty"), note("not_good"));
     const original = f.client.getTranscript;
@@ -170,10 +170,32 @@ describe("Granola synchronization", () => {
       "2030-02-07 Team Sync.granola.json",
     ]);
     f.client.getTranscript = original;
-    await sync.poll(signal);
-    expect(f.lists).toEqual([undefined, undefined]);
+    f.clock.now += 300_000;
+    f.notes[0]!.updated_at = timestamp(0);
+    const restarted = await f.create();
+    await restarted.poll(signal);
+    expect(f.lists).toEqual([undefined, start - 60_000]);
+    expect(f.jobs.map((j) => j.job.id)).toEqual(["not_good", "not_a"]);
+    f.clock.now += DAY;
+    await restarted.poll(signal);
     expect(f.jobs.map((j) => j.job.id)).toEqual(["not_good", "not_a", "not_empty"]);
     expect(new Set(f.jobs.map((j) => j.file)).size).toBe(3);
+  });
+
+  test("an interrupted list preserves historical classifications without moving the checkpoint", async () => {
+    const f = await fixture();
+    const old = note("not_old", -12);
+    f.notes.unshift(old);
+    const list = f.client.listNotes;
+    f.client.listNotes = async function* () {
+      yield old;
+      throw new Error("page failed");
+    };
+    await expect((await f.create()).poll(signal)).rejects.toThrow("page failed");
+    f.client.listNotes = list;
+    await (await f.create()).poll(signal);
+    expect(f.lists).toEqual([undefined]);
+    expect(f.details).toEqual(["not_old", "not_a"]);
   });
 
   test("keeps the initial cutoff across failed requests and cancels without advancing it", async () => {
@@ -196,12 +218,48 @@ describe("Granola synchronization", () => {
     expect(f.jobs).toHaveLength(1);
   });
 
+  test("keeps default state outside watched files and scopes it by root", async () => {
+    const f = await fixture();
+    const previous = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = f.deps.stateDir;
+    try {
+      const deps = { client: f.client, now: f.deps.now };
+      await createGranolaSync(f.cfg, () => {}, deps);
+      f.cfg.watch.root_dir = await makeTempDir();
+      await createGranolaSync(f.cfg, () => {}, deps);
+      const dir = path.join(f.deps.stateDir, "cassette", "granola");
+      expect(await readdir(dir)).toHaveLength(2);
+      expect(await readdir(f.root)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = previous;
+    }
+  });
+
+  test("an unavailable note in the overlap window waits for an update or a full scan", async () => {
+    const f = await fixture();
+    f.notes[0]!.updated_at = timestamp(0);
+    f.client.getTranscript = async () => {
+      throw new GranolaHttpError(404);
+    };
+    await (await f.create()).poll(signal);
+    f.clock.now += 300_000;
+    await (await f.create()).poll(signal);
+    expect(f.details).toEqual(["not_a"]);
+    expect(f.lists).toEqual([undefined, start - 60_000]);
+  });
+
   test("detects a damaged state file instead of resetting completed IDs", async () => {
     const f = await fixture();
     await f.create();
     const [file] = await readdir(f.deps.stateDir);
     await writeFile(path.join(f.deps.stateDir, file!), "broken");
     await expect(f.create()).rejects.toThrow("Cannot read Granola sync state");
+    await writeFile(path.join(f.root, "local.json"), JSON.stringify({ segments: ["local"] }));
+    await f.run();
+    expect(f.inputs[0]).toContain("local");
+    expect(f.lists).toHaveLength(0);
+    expect(await readFile(path.join(f.deps.stateDir, file!), "utf8")).toBe("broken");
   });
 
   test("retries an interrupted publish and keeps progress separate for each owner", async () => {
@@ -234,6 +292,8 @@ describe("Granola synchronization", () => {
     expect(Buffer.byteLength(path.basename(long))).toBeLessThan(256);
     await Bun.write(path.join(f.root, "2030/02-04/2030-02-08 Meeting.md"), "mine");
     expect(await archivePath(f.cfg, date, null, "not_x")).toEndWith("Meeting not_x.granola.json");
+    await Bun.write(path.join(f.root, "2030/02-04/2030-02-08 Meeting not_x.md"), "also mine");
+    await expect(archivePath(f.cfg, date, null, "not_x")).rejects.toThrow("already in use");
   });
 });
 
@@ -258,6 +318,7 @@ describe("Granola in watch mode", () => {
     await f.run();
     expect(await readdir(f.root)).toEqual([]);
     expect(f.inputs).toHaveLength(0);
+    f.clock.now += DAY;
     await f.run();
     const stem = path.join(f.root, "2030/02-04/2030-02-07 Planning");
     const raw = JSON.parse(await readFile(stem + ".granola.json", "utf8"));
@@ -266,6 +327,15 @@ describe("Granola in watch mode", () => {
     expect(await readFile(stem + ".md", "utf8")).toBe("Step 1");
     expect(pages).toHaveLength(0);
   });
+
+  test("disabled imports skip retained archives before the stability wait", async () => {
+    const f = await fixture();
+    await f.run();
+    const config = baseConfig(f.root);
+    config.watch.stable_window_ms = 30_000;
+    await runBackfill(config, { llmClient: f.llmClient });
+    expect(f.inputs).toHaveLength(1);
+  }, 1500);
 
   test("retained archives survive disabling Granola without affecting unrelated local JSON", async () => {
     const f = await fixture();
@@ -282,6 +352,59 @@ describe("Granola in watch mode", () => {
     expect(f.inputs.length).toBe(2);
     expect(f.inputs[1]).toContain("local");
     expect(await fileExists(path.join(f.root, "unrelated.granola.md"))).toBe(true);
+  });
+
+  test("later local inputs use distinct outputs even when overwrite is enabled", async () => {
+    const f = await fixture();
+    f.cfg.output.copy_to = await makeTempDir();
+    f.cfg.output.copy_filename = "same";
+    await f.run();
+    const stem = path.join(f.root, "2030/02-04/2030-02-07 Team Sync");
+    await writeFile(stem + ".json", JSON.stringify({ segments: ["local"] }));
+    await runBackfill(f.cfg, { llmClient: f.llmClient });
+    expect(await readFile(stem + ".json.md", "utf8")).toBe("Step 2");
+    f.cfg.watch.include_glob = "**/*.vtt";
+    f.cfg.output.overwrite = true;
+    await writeFile(stem + ".vtt", "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nLocal VTT\n");
+    await runBackfill(f.cfg, { llmClient: f.llmClient });
+    expect(await readFile(stem + ".vtt.md", "utf8")).toBe("Step 3");
+    expect(await readFile(stem + ".md", "utf8")).toBe("Step 1");
+    expect(await readFile(path.join(f.cfg.output.copy_to, "same.md"), "utf8")).toBe("Step 1");
+  });
+
+  test("a failed output write preserves the archive and resumes at the same stem", async () => {
+    const f = await fixture();
+    f.cfg.steps = [
+      { name: "one", prompt: "one", suffix: ".clean.md" },
+      { name: "two", prompt: "two", suffix: ".summary.md" },
+    ];
+    const stem = path.join(f.root, "2030/02-04/2030-02-07 Team Sync");
+    await f.run({
+      async generate(prompt, input) {
+        if (prompt === "two") await mkdir(stem + ".summary.md");
+        return f.llmClient.generate(prompt, input, f.cfg.llm);
+      },
+    });
+    expect(await fileExists(stem + ".granola.json")).toBe(true);
+    expect(await readdir(path.dirname(stem))).toHaveLength(3);
+    await rename(stem + ".summary.md", stem + ".obstruction");
+    await f.run();
+    expect(f.fetched).toEqual(["not_a"]);
+    expect(f.inputs.slice(1)).toEqual(["Step 1", "Step 1"]);
+    expect(await readFile(stem + ".summary.md", "utf8")).toBe("Step 3");
+  });
+
+  test("colliding multilingual titles fit the byte limit including the note ID", async () => {
+    const f = await fixture();
+    f.notes.push(note("not_b"));
+    const out = await makeTempDir();
+    f.cfg.output.copy_to = out;
+    f.cfg.output.copy_filename = "{{title}}";
+    await f.run({ generate: async () => `---\ntitle: ${"界🚀".repeat(100)}\n---\nDone` });
+    const files = await readdir(out);
+    expect(files).toHaveLength(2);
+    expect(files.some((name) => name.endsWith(" not_b.md"))).toBe(true);
+    expect(files.every((name) => Buffer.byteLength(name) <= 255 && !name.includes("�"))).toBe(true);
   });
 
   test("a Granola copy never overwrites an existing note with the same title", async () => {

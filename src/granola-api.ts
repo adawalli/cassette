@@ -83,31 +83,39 @@ export function createGranolaClient(
       if (wait > 0) await delay(wait, undefined, { signal });
       nextRequest = Date.now() + 200;
       let response: Response;
+      let body: unknown;
       try {
         response = await request(url, {
           headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
           redirect: "error",
           signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
         });
-      } catch {
+        if (response.ok) body = await response.json();
+        else await response.body?.cancel();
+      } catch (error) {
         signal.throwIfAborted();
+        if (error instanceof SyntaxError) throw new Error("Invalid Granola response");
         if (attempt >= 2) throw new Error("Granola request failed");
         nextRequest = Date.now() + 1000 * 2 ** attempt;
         continue;
       }
+      signal.throwIfAborted();
       if (response.ok) {
         // Never include response bodies, headers, or private note fields in diagnostics.
-        const result = schema.safeParse(await response.json().catch(() => null));
+        const result = schema.safeParse(body);
         if (!result.success) throw new Error("Invalid Granola response");
         return result.data;
       }
-      await response.body?.cancel();
       if ((response.status !== 429 && response.status < 500) || attempt >= 2) {
         throw new GranolaHttpError(response.status);
       }
-      const seconds = Number(response.headers.get("retry-after"));
-      nextRequest =
-        Date.now() + Math.max(1000 * 2 ** attempt, Number.isFinite(seconds) ? seconds * 1000 : 0);
+      const retryAfter = response.headers.get("retry-after")?.trim() ?? "";
+      const delayMs = /^\d+$/.test(retryAfter)
+        ? Number(retryAfter) * 1000
+        : Date.parse(retryAfter) - Date.now();
+      // Defer long waits to the next poll instead of holding a request open.
+      if (delayMs > 60_000) throw new GranolaHttpError(response.status);
+      nextRequest = Date.now() + Math.max(1000 * 2 ** attempt, delayMs || 0);
     }
   }
 

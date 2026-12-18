@@ -206,9 +206,13 @@ Granola's [API](https://docs.granola.ai/api-reference/list-notes) lists notes on
   2030-02-08 Team Sync.summary.md
 ```
 
-Cassette manages `.granola.json` files separately from ordinary file globs and JSONPath settings. It uses the note ID to distinguish filename collisions. The same serial queue, prompts, output copies and completion hooks apply to these imports.
+Cassette manages `.granola.json` files separately from ordinary file globs and JSONPath settings. It uses the note ID to distinguish filename collisions. The same serial queue, prompts, output copies and completion hooks apply to these imports. If a local recording arrives later with the same name, Cassette keeps its extension in the output name, such as `Team Sync.vtt.md`, to protect the imported Markdown.
 
 **Recovery.** Cassette tracks progress by account, watch directory and note ID under `$XDG_STATE_HOME/cassette/granola` (default `~/.local/state/cassette/granola`). Preserve that state across restarts. A successful import stays complete even with `output.overwrite: true`. Later edits or resumed transcription do not update the saved transcript or Markdown.
+
+A note with an empty or unavailable transcript is retried when it changes or during the daily scan. If Cassette cannot read its sync state, it pauses Granola imports and continues processing local files. Restore the state and restart Cassette to resume imports.
+
+Output copies and shell hooks are best effort. A crash after the final Markdown write can interrupt either action. Cassette skips those actions on recovery to avoid repeating side effects.
 
 Temporary API errors leave ordinary file processing available. If an LLM call fails, watch mode pauses intake. Fix the cause and restart Cassette to resume unfinished steps from the saved JSON.
 
