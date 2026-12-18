@@ -25,7 +25,8 @@ const savedState = z.object({
     noteIdSchema,
     z.union([
       z.literal("done"),
-      z.literal("old"),
+      z.literal("old"), // Legacy entries have no version. Check them once more.
+      z.object({ oldVersion: z.string() }),
       z.object({ retryVersion: z.string() }),
       z.object({
         file: z.string().regex(/^\d{4}[/\\]\d\d-\d\d[/\\][\p{L}\p{M}\p{N} ._-]+\.granola\.json$/u),
@@ -126,7 +127,7 @@ export async function createGranolaSync(
     if (note.id !== id || !owned(note)) return;
     const when = new Date(note.calendar_event?.scheduled_start_time ?? note.created_at);
     if (when.getTime() < state.since) {
-      state.notes[id] = "old";
+      state.notes[id] = { oldVersion: note.updated_at };
       return;
     }
 
@@ -162,13 +163,12 @@ export async function createGranolaSync(
         signal.throwIfAborted();
         if (!owned(note)) continue;
         const entry = state.notes[note.id];
-        if (
-          entry &&
-          (typeof entry === "string" ||
-            "file" in entry ||
-            (!full && entry.retryVersion === note.updated_at))
-        )
-          continue;
+        if (entry === "done") continue;
+        if (entry && entry !== "old") {
+          if ("file" in entry) continue;
+          if ("oldVersion" in entry && entry.oldVersion === note.updated_at) continue;
+          if ("retryVersion" in entry && !full && entry.retryVersion === note.updated_at) continue;
+        }
         try {
           await importNote(note.id, signal);
         } catch (error) {
