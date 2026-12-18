@@ -1,8 +1,10 @@
-import { readdir, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
 export const SUPPORTED_EXTENSIONS = new Set([".json", ".vtt"]);
+export const GRANOLA_SUFFIX = ".granola.json";
 
 export function normalizeForGlob(filePath: string): string {
   return filePath.split(path.sep).join("/");
@@ -30,6 +32,26 @@ export async function exists(filePath: string): Promise<boolean> {
       return false;
     }
     throw err;
+  }
+}
+
+// Keep incomplete files out of watchers and restart recovery. The temporary
+// file is on the same filesystem so the final rename is atomic.
+export async function writeAtomic(file: string, contents: string): Promise<void> {
+  const dir = path.dirname(file);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = path.join(dir, `.${randomUUID()}.tmp`);
+  const handle = await open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(contents);
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, file);
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
   }
 }
 

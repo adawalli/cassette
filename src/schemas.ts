@@ -85,6 +85,15 @@ export const IntakeConfigSchema = z.object({
   delete_source: z.boolean().default(true),
 });
 
+export const GranolaConfigSchema = z.object({
+  owner_email: z.string().trim().email().toLowerCase(),
+  poll_interval_ms: z.number().int().positive().max(2_147_483_647).default(300_000),
+});
+
+export const GranolaEnvSchema = z.object({
+  GRANOLA_API_KEY: z.string().trim().min(1),
+});
+
 export const TranscriberConfigSchema = z
   .object({
     watch: WatchConfigSchema,
@@ -96,6 +105,7 @@ export const TranscriberConfigSchema = z
     steps: z.array(StepConfigSchema).min(1).optional(),
     on_complete: OnCompleteConfigSchema.optional(),
     intake: IntakeConfigSchema.optional(),
+    granola: GranolaConfigSchema.optional(),
   })
   .refine((data) => Boolean(data.prompt) !== Boolean(data.steps), {
     message: "Provide either 'prompt' or 'steps', not both (and not neither)",
@@ -127,7 +137,7 @@ export type StepResult = {
 
 export type ProcessingResult =
   | { status: "success"; markdownPath: string; warnings: string[]; stepResults?: StepResult[] }
-  | { status: "skipped"; reason: "markdown_exists" | "source_missing" }
+  | { status: "skipped"; reason: "markdown_exists" | "source_missing" | "granola_archive" }
   | { status: "blocked"; errorMessage: string; failedStep: string }
   | {
       status: "failed";

@@ -2,6 +2,11 @@
 
 Use a user LaunchAgent so the cassette runs continuously after login.
 
+If you enable Granola, the launched process also needs `GRANOLA_API_KEY`.
+The example starts Bun directly, so it does not load your interactive shell settings.
+Supply the variable through your service environment or a private launcher that loads it before starting Cassette.
+Keep actual keys out of shared configuration files and logs.
+
 ## 1. Create plist
 
 Save this as `~/Library/LaunchAgents/com.example.cassette.plist` (replace `com.example` with your own reverse-domain prefix):

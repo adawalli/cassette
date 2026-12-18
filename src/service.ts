@@ -1,4 +1,10 @@
 import { createFileFilter } from "./file-filter";
+import {
+  createGranolaSync,
+  startGranolaPolling,
+  type GranolaDeps,
+  type GranolaJob,
+} from "./granola";
 import { runOnCompleteHook } from "./hooks";
 import { executeIntake, startIntakeWatcher } from "./intake";
 import type { LlmClient } from "./llm";
@@ -16,6 +22,7 @@ import { startRecursiveWatcher } from "./watcher";
 
 type ServiceDeps = {
   llmClient: LlmClient;
+  granola?: GranolaDeps;
 };
 
 function logProcessingResult(filePath: string, result: ProcessingResult): void {
@@ -103,13 +110,21 @@ export function scanInputFiles(config: ResolvedTranscriberConfig): Promise<strin
 function makeProcessAndLog(
   config: ResolvedTranscriberConfig,
   deps: ServiceDeps,
-): (filePath: string) => Promise<ProcessingResult> {
-  return async (filePath: string) => {
+): (filePath: string, job?: GranolaJob) => Promise<ProcessingResult> {
+  return async (filePath: string, job?: GranolaJob) => {
     logger.debug(`[processor] processing: ${filePath}`);
     const result = await processTranscriptFile(filePath, config, {
       llmClient: deps.llmClient,
+      granolaId: job?.id,
     });
     logProcessingResult(filePath, result);
+    if (
+      job &&
+      (result.status === "success" ||
+        (result.status === "skipped" && result.reason === "markdown_exists"))
+    ) {
+      await job.complete();
+    }
     await fireOnCompleteHooks(filePath, result, config);
     return result;
   };
@@ -155,8 +170,9 @@ export async function runService(
   const processAndLog = makeProcessAndLog(config, deps);
   let paused = false;
   let intakeWatcher: AsyncHandle | null = null;
+  let granolaWatcher: AsyncHandle | null = null;
 
-  const enqueuePath = (filePath: string): void => {
+  const enqueuePath = (filePath: string, job?: GranolaJob): void => {
     if (paused || pending.has(filePath)) {
       return;
     }
@@ -164,10 +180,11 @@ export async function runService(
     queue.enqueue(async () => {
       try {
         if (paused) return;
-        const result = await processAndLog(filePath);
+        const result = await processAndLog(filePath, job);
         if (result.status === "blocked") {
           paused = true;
           intakeWatcher?.stop();
+          granolaWatcher?.stop();
           logger.error(
             `[service] processing paused after LLM failure; intake stopped, source files preserved. Restart Cassette after fixing the LLM configuration or upstream service.`,
           );
@@ -179,6 +196,9 @@ export async function runService(
   };
 
   const configWithIntake = config.intake ? (config as ConfigWithIntake) : null;
+  const granola = config.granola
+    ? await createGranolaSync(config, enqueuePath, deps.granola)
+    : null;
 
   // Intaken files land inside root_dir, so the scan below finds them again. Collect both
   // before enqueuing: `pending` alone would miss a duplicate whose first run already finished.
@@ -186,23 +206,31 @@ export async function runService(
   for (const filePath of await scanInputFiles(config)) {
     startupFiles.add(filePath);
   }
+  // Finish reading pending archives before opening any long-lived watchers.
+  if (granola) await granola.recover();
   for (const filePath of startupFiles) {
     enqueuePath(filePath);
   }
 
   const mainWatcher = startRecursiveWatcher({ config, onFilePath: enqueuePath });
-  intakeWatcher = configWithIntake
-    ? startIntakeWatcher({ config: configWithIntake, onIntake: enqueuePath })
-    : null;
+  intakeWatcher =
+    configWithIntake && !paused
+      ? startIntakeWatcher({ config: configWithIntake, onIntake: enqueuePath })
+      : null;
+  if (granola && config.granola && !paused) {
+    granolaWatcher = startGranolaPolling(granola, config.granola.poll_interval_ms);
+  }
 
   return {
     stop: () => {
       mainWatcher.stop();
       intakeWatcher?.stop();
+      granolaWatcher?.stop();
     },
     onIdle: async () => {
       await intakeWatcher?.onIdle();
       await mainWatcher.onIdle();
+      await granolaWatcher?.onIdle();
       await queue.onIdle();
     },
   };
