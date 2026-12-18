@@ -1,6 +1,7 @@
 import { createFileFilter } from "./file-filter";
 import {
   createGranolaSync,
+  GranolaStateError,
   startGranolaPolling,
   type GranolaDeps,
   type GranolaJob,
@@ -41,7 +42,7 @@ function logProcessingResult(filePath: string, result: ProcessingResult): void {
   }
 
   if (result.status === "skipped") {
-    const log = result.reason === "source_missing" ? logger.debug : logger.info;
+    const log = result.reason === "markdown_exists" ? logger.info : logger.debug;
     log(`[processor] skipped (${result.reason}): ${filePath}`);
     return;
   }
@@ -197,7 +198,13 @@ export async function runService(
 
   const configWithIntake = config.intake ? (config as ConfigWithIntake) : null;
   const granola = config.granola
-    ? await createGranolaSync(config, enqueuePath, deps.granola)
+    ? await createGranolaSync(config, enqueuePath, deps.granola).catch((error: unknown) => {
+        if (!(error instanceof GranolaStateError)) throw error;
+        logger.error(
+          `[granola] ${error.message}. Imports paused. Restore the state and restart Cassette.`,
+        );
+        return null;
+      })
     : null;
 
   // Intaken files land inside root_dir, so the scan below finds them again. Collect both

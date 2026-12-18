@@ -2,7 +2,7 @@ import { constants, copyFile, mkdir, readFile, rename, stat, writeFile } from "n
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { extractTranscriptUnits, renderTranscript } from "./extract";
-import { extractGranolaUnits, GRANOLA_FORMAT } from "./granola-transcript";
+import { extractGranolaUnits, GRANOLA_FORMAT, hasArchiveMarker } from "./granola-transcript";
 import type { LlmClient } from "./llm";
 import { logger } from "./logger";
 import {
@@ -14,6 +14,7 @@ import {
   isVttPath,
   markdownPathFor,
   replaceTemplateVars,
+  truncateUtf8,
   writeAtomic,
 } from "./paths";
 import { waitForStableFile } from "./stable-wait";
@@ -105,7 +106,7 @@ async function copyOutput(
   stem: string,
   copyFilename?: string,
   markdownContent?: string,
-  granolaId?: string,
+  collisionTag?: string,
 ): Promise<void> {
   const destDir = expandTilde(copyTo);
   let destFilename: string;
@@ -113,7 +114,7 @@ async function copyOutput(
   if (copyFilename) {
     const title = (markdownContent ? extractTitleFromMarkdown(markdownContent) : undefined) ?? stem;
     const resolved = replaceTemplateVars(copyFilename, { date: recordingDate, stem, title });
-    const trimmed = path.basename(sanitizeFilename(resolved)).slice(0, 200).trim();
+    const trimmed = truncateUtf8(path.basename(sanitizeFilename(resolved)), 200).trim();
     if (trimmed.length === 0) {
       destFilename = `${recordingDate} ${stem}.md`;
     } else if (path.extname(trimmed).toLowerCase() === ".md") {
@@ -125,17 +126,21 @@ async function copyOutput(
     destFilename = `${recordingDate} ${stem}.md`;
   }
 
+  if (collisionTag) {
+    const budget = 255 - Buffer.byteLength(` ${collisionTag}.md`);
+    destFilename = truncateUtf8(path.parse(destFilename).name, budget) + ".md";
+  }
   let destPath = path.join(destDir, destFilename);
   await mkdir(destDir, { recursive: true });
-  if (granolaId && path.resolve(sourcePath) === path.resolve(destPath)) return;
+  if (collisionTag && path.resolve(sourcePath) === path.resolve(destPath)) return;
   if (await exists(destPath)) {
-    if (granolaId) {
-      destPath = path.join(destDir, `${path.parse(destFilename).name} ${granolaId}.md`);
+    if (collisionTag) {
+      destPath = path.join(destDir, `${path.parse(destFilename).name} ${collisionTag}.md`);
     } else {
       logger.warn(`copy target already exists, overwriting: ${destPath}`);
     }
   }
-  await copyFile(sourcePath, destPath, granolaId ? constants.COPYFILE_EXCL : 0);
+  await copyFile(sourcePath, destPath, collisionTag ? constants.COPYFILE_EXCL : 0);
   logger.info(`copied output: ${destPath}`);
 }
 
@@ -195,11 +200,7 @@ export async function processTranscriptFile(
   const { steps } = config;
 
   const overwrite = !deps.granolaId && config.output.overwrite;
-  const stemPath = deps.granolaId ? filePath.slice(0, -GRANOLA_SUFFIX.length) : undefined;
-  const outputPaths = steps.map((step) => {
-    const suffix = step.suffix ?? config.output.markdown_suffix;
-    return stemPath ? stemPath + suffix : markdownPathFor(filePath, suffix);
-  });
+  const archiveName = filePath.toLowerCase().endsWith(GRANOLA_SUFFIX);
 
   let currentStepIndex = -1;
   try {
@@ -207,6 +208,26 @@ export async function processTranscriptFile(
       logger.debug(`skipping - source no longer exists: ${filePath}`);
       return { status: "skipped", reason: "source_missing" };
     }
+
+    if (!deps.granolaId && archiveName && (await hasArchiveMarker(filePath))) {
+      return { status: "skipped", reason: "granola_archive" };
+    }
+    // A local recording may arrive after the import claimed this stem.
+    const sibling = markdownPathFor(filePath, GRANOLA_SUFFIX);
+    const localCollision =
+      !deps.granolaId &&
+      Buffer.byteLength(path.basename(sibling)) <= 255 &&
+      (await exists(sibling)) &&
+      (await hasArchiveMarker(sibling));
+    const stemPath = deps.granolaId
+      ? filePath.slice(0, -GRANOLA_SUFFIX.length)
+      : localCollision
+        ? filePath
+        : undefined;
+    const outputPaths = steps.map((step) => {
+      const suffix = step.suffix ?? config.output.markdown_suffix;
+      return stemPath ? stemPath + suffix : markdownPathFor(filePath, suffix);
+    });
 
     if (!overwrite) {
       const existChecks = await Promise.all(outputPaths.map((p) => exists(p)));
@@ -247,7 +268,7 @@ export async function processTranscriptFile(
     // or move them to quarantine. Unrelated JSON using the same suffix still works.
     if (
       !deps.granolaId &&
-      filePath.endsWith(GRANOLA_SUFFIX) &&
+      archiveName &&
       (json as { format?: unknown } | null)?.format === GRANOLA_FORMAT
     ) {
       return { status: "skipped", reason: "granola_archive" };
@@ -320,7 +341,7 @@ export async function processTranscriptFile(
           stem,
           config.output.copy_filename,
           currentInput,
-          deps.granolaId,
+          deps.granolaId ?? (localCollision ? path.extname(filePath).slice(1) : undefined),
         );
       } catch (copyErr) {
         logger.warn(
@@ -344,7 +365,8 @@ export async function processTranscriptFile(
     logger.error(
       `processing error for ${filePath}${failedStep ? ` at step "${failedStep}"` : ""}: ${errorMessage(error)}`,
     );
-    const quarantine = await quarantineFailure(filePath, config, error, now);
+    // The sync state needs the original archive path to resume unfinished steps.
+    const quarantine = deps.granolaId ? {} : await quarantineFailure(filePath, config, error, now);
     return {
       status: "failed",
       errorMessage: errorMessage(error),

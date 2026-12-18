@@ -109,6 +109,43 @@ describe("Granola API", () => {
     expect(requests).toBe(1);
   });
 
+  test("retries an interrupted body, rejects invalid JSON, and preserves cancellation", async () => {
+    let attempts = 0;
+    const interrupt = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new Error("reset"));
+          },
+        }),
+      );
+    const client = createGranolaClient(env, async () =>
+      ++attempts === 1 ? interrupt() : Response.json(note),
+    );
+    expect((await client.getNote(note.id, signal)).id).toBe(note.id);
+    expect(attempts).toBe(2);
+    const bad = createGranolaClient(env, async () => new Response("{"));
+    await expect(bad.getNote(note.id, signal)).rejects.toThrow("Invalid Granola response");
+    const controller = new AbortController();
+    const aborted = createGranolaClient(env, async () => {
+      controller.abort(new Error("shutdown"));
+      return interrupt();
+    });
+    await expect(aborted.getNote(note.id, controller.signal)).rejects.toThrow("shutdown");
+  });
+
+  test("defers long Retry-After values to the next poll without overflowing timers", async () => {
+    for (const value of ["3600", "9999999999", new Date(Date.now() + 120_000).toUTCString()]) {
+      let attempts = 0;
+      const client = createGranolaClient(env, async () => {
+        attempts++;
+        return new Response(null, { status: 429, headers: { "Retry-After": value } });
+      });
+      await expect(client.getNote(note.id, signal)).rejects.toThrow("429");
+      expect(attempts).toBe(1);
+    }
+  }, 1000);
+
   test("retries a rate limit, and cancellation interrupts network backoff", async () => {
     let requests = 0;
     const client = createGranolaClient(env, async () =>

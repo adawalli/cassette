@@ -1,8 +1,9 @@
+import { open } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { noteIdSchema, transcriptSchema } from "./granola-api";
 import { weekSubpath } from "./intake";
-import { exists, GRANOLA_SUFFIX } from "./paths";
+import { exists, GRANOLA_SUFFIX, truncateUtf8 } from "./paths";
 import type { ResolvedTranscriberConfig, TranscriptUnit } from "./schemas";
 
 export const GRANOLA_FORMAT = "cassette/granola-v1";
@@ -11,6 +12,20 @@ const archive = z.object({
   note_id: noteIdSchema,
   transcript: transcriptSchema,
 });
+
+// Cassette writes the format marker first, so startup can recognize a saved
+// transcript without reading the whole file or waiting for local exports.
+export async function hasArchiveMarker(file: string): Promise<boolean> {
+  const handle = await open(file, "r");
+  try {
+    const prefix = Buffer.from(`{"format":"${GRANOLA_FORMAT}",`);
+    const bytes = Buffer.alloc(prefix.length);
+    await handle.read(bytes, 0, bytes.length, 0);
+    return bytes.equals(prefix);
+  } finally {
+    await handle.close();
+  }
+}
 
 export function extractGranolaUnits(json: unknown, id: string): TranscriptUnit[] {
   const parsed = archive.safeParse(json);
@@ -39,11 +54,7 @@ export async function archivePath(
     .replace(/[^\p{L}\p{M}\p{N} ._-]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  let name = "";
-  for (const char of safe) {
-    if (Buffer.byteLength(name + char) > 140) break;
-    name += char;
-  }
+  const name = truncateUtf8(safe, 140);
   const pad = (n: number) => String(n).padStart(2, "0");
   const date = `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())}`;
   const stem = path.join(weekSubpath(when), `${date} ${name.trim() || "Meeting"}`);
