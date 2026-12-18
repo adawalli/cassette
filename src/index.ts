@@ -66,7 +66,7 @@ export function helpText(): string {
     "",
     "Options:",
     "  --config <path>  Override config file location.",
-    "  --once           Process existing files and exit.",
+    "  --once           Process local files and exit without contacting Granola.",
     "  --debug          Enable verbose debug output.",
     "  --force          Overwrite config when used with init.",
     "  --version, -V    Show version.",

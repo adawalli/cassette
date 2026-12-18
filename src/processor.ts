@@ -1,17 +1,20 @@
-import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { constants, copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { extractTranscriptUnits, renderTranscript } from "./extract";
+import { extractGranolaUnits, GRANOLA_FORMAT } from "./granola-transcript";
 import type { LlmClient } from "./llm";
 import { logger } from "./logger";
 import {
   errorMessage,
   exists,
   expandTilde,
+  GRANOLA_SUFFIX,
   isEnoent,
   isVttPath,
   markdownPathFor,
   replaceTemplateVars,
+  writeAtomic,
 } from "./paths";
 import { waitForStableFile } from "./stable-wait";
 import { extractVttTranscriptUnits } from "./vtt-extract";
@@ -19,6 +22,7 @@ import type { ProcessingResult, ResolvedTranscriberConfig, StepResult } from "./
 
 type ProcessorDeps = {
   llmClient: LlmClient;
+  granolaId?: string;
 };
 
 function formatErrorLog(error: unknown, now: Date): string {
@@ -101,6 +105,7 @@ async function copyOutput(
   stem: string,
   copyFilename?: string,
   markdownContent?: string,
+  granolaId?: string,
 ): Promise<void> {
   const destDir = expandTilde(copyTo);
   let destFilename: string;
@@ -120,12 +125,17 @@ async function copyOutput(
     destFilename = `${recordingDate} ${stem}.md`;
   }
 
-  const destPath = path.join(destDir, destFilename);
+  let destPath = path.join(destDir, destFilename);
   await mkdir(destDir, { recursive: true });
+  if (granolaId && path.resolve(sourcePath) === path.resolve(destPath)) return;
   if (await exists(destPath)) {
-    logger.warn(`copy target already exists, overwriting: ${destPath}`);
+    if (granolaId) {
+      destPath = path.join(destDir, `${path.parse(destFilename).name} ${granolaId}.md`);
+    } else {
+      logger.warn(`copy target already exists, overwriting: ${destPath}`);
+    }
   }
-  await copyFile(sourcePath, destPath);
+  await copyFile(sourcePath, destPath, granolaId ? constants.COPYFILE_EXCL : 0);
   logger.info(`copied output: ${destPath}`);
 }
 
@@ -184,9 +194,12 @@ export async function processTranscriptFile(
   const now = new Date();
   const { steps } = config;
 
-  const outputPaths = steps.map((step) =>
-    markdownPathFor(filePath, step.suffix ?? config.output.markdown_suffix),
-  );
+  const overwrite = !deps.granolaId && config.output.overwrite;
+  const stemPath = deps.granolaId ? filePath.slice(0, -GRANOLA_SUFFIX.length) : undefined;
+  const outputPaths = steps.map((step) => {
+    const suffix = step.suffix ?? config.output.markdown_suffix;
+    return stemPath ? stemPath + suffix : markdownPathFor(filePath, suffix);
+  });
 
   let currentStepIndex = -1;
   try {
@@ -195,7 +208,7 @@ export async function processTranscriptFile(
       return { status: "skipped", reason: "source_missing" };
     }
 
-    if (!config.output.overwrite) {
+    if (!overwrite) {
       const existChecks = await Promise.all(outputPaths.map((p) => exists(p)));
       if (existChecks.every(Boolean)) {
         logger.debug(`skipping - all outputs exist: ${outputPaths.join(", ")}`);
@@ -203,14 +216,17 @@ export async function processTranscriptFile(
       }
     }
 
-    logger.info(
-      `waiting for stable file ${filePath} (stable_window_ms=${config.watch.stable_window_ms})`,
-    );
     let recordingDate: string;
     let raw: string;
     try {
-      await waitForStableFile(filePath, config.watch.stable_window_ms);
-      logger.debug(`file stabilized: ${filePath}`);
+      // Granola snapshots are atomically published after the final page.
+      if (!deps.granolaId) {
+        logger.info(
+          `waiting for stable file ${filePath} (stable_window_ms=${config.watch.stable_window_ms})`,
+        );
+        await waitForStableFile(filePath, config.watch.stable_window_ms);
+        logger.debug(`file stabilized: ${filePath}`);
+      }
       const filenameDate = recordingDateFromFilename(filePath);
       recordingDate = filenameDate ?? recordingDateFromBirthtime(await stat(filePath));
       logger.debug(
@@ -225,9 +241,22 @@ export async function processTranscriptFile(
       throw error;
     }
     logger.debug(`read input bytes: ${raw.length}`);
-    const units = isVttPath(filePath)
+    const vtt = isVttPath(filePath);
+    const json: unknown = vtt ? undefined : JSON.parse(raw);
+    // Disabling Granola must not feed retained snapshots through normal JSONPath
+    // or move them to quarantine. Unrelated JSON using the same suffix still works.
+    if (
+      !deps.granolaId &&
+      filePath.endsWith(GRANOLA_SUFFIX) &&
+      (json as { format?: unknown } | null)?.format === GRANOLA_FORMAT
+    ) {
+      return { status: "skipped", reason: "granola_archive" };
+    }
+    const units = vtt
       ? extractVttTranscriptUnits(raw)
-      : extractTranscriptUnits(JSON.parse(raw) as unknown, config.transcript);
+      : deps.granolaId
+        ? extractGranolaUnits(json, deps.granolaId)
+        : extractTranscriptUnits(json, config.transcript);
     logger.info(`extracted transcript units: ${units.length}`);
     let currentInput = `Recording date: ${recordingDate}\n\n${renderTranscript(units)}`;
     logger.debug(`rendered transcript chars: ${currentInput.length}`);
@@ -242,7 +271,7 @@ export async function processTranscriptFile(
 
       let stepOutput: string;
 
-      if (!config.output.overwrite && (await exists(outPath))) {
+      if (!overwrite && (await exists(outPath))) {
         logger.debug(`step "${step.name}" output exists, reading from disk: ${outPath}`);
         stepOutput = await readFile(outPath, "utf8");
       } else {
@@ -258,7 +287,9 @@ export async function processTranscriptFile(
         }
         stepOutput = stripOuterCodeFence(generated.trimStart());
         logger.debug(`step "${step.name}" received output chars: ${stepOutput.length}`);
-        await writeFile(outPath, stepOutput, "utf8");
+        // On restart, an existing Granola output marks the entire step complete.
+        if (deps.granolaId) await writeAtomic(outPath, stepOutput);
+        else await writeFile(outPath, stepOutput, "utf8");
         logger.debug(`step "${step.name}" wrote output: ${outPath}`);
       }
 
@@ -273,7 +304,9 @@ export async function processTranscriptFile(
     const lastStep = stepResults[stepResults.length - 1]!;
 
     if (config.output.copy_to) {
-      const rawStem = path.basename(filePath, path.extname(filePath));
+      const rawStem = stemPath
+        ? path.basename(stemPath)
+        : path.basename(filePath, path.extname(filePath));
       let stem = stripDateFromStem(rawStem);
       if (config.output.stem_strip) {
         stem = applyStemStrip(stem, config.output.stem_strip);
@@ -287,6 +320,7 @@ export async function processTranscriptFile(
           stem,
           config.output.copy_filename,
           currentInput,
+          deps.granolaId,
         );
       } catch (copyErr) {
         logger.warn(

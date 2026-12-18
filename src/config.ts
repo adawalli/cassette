@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { logger } from "./logger";
-import { exists, expandTilde } from "./paths";
+import { exists, expandTilde, GRANOLA_SUFFIX } from "./paths";
 import {
   TranscriberConfigSchema,
   type TranscriberConfig,
@@ -26,6 +26,11 @@ export const DEFAULT_CONFIG_YAML = `watch:
   include_glob: "**/*.{json,vtt}"
   exclude_glob:
     - "**/_failed/**"
+
+# Optional Granola imports in watch mode. Set GRANOLA_API_KEY in the environment.
+# granola:
+#   owner_email: you@example.com
+#   poll_interval_ms: 300000
 
 output:
   markdown_suffix: ".md"
@@ -113,6 +118,11 @@ export function normalizeSteps(config: TranscriberConfig): ResolvedTranscriberCo
   const steps: StepConfig[] = config.steps ?? [{ name: "default", prompt: config.prompt! }];
 
   const suffixes = steps.map((s) => s.suffix ?? config.output.markdown_suffix);
+  if (config.granola && suffixes.some((suffix) => suffix.toLowerCase() === GRANOLA_SUFFIX)) {
+    throw new Error(
+      `${GRANOLA_SUFFIX} is reserved for Granola transcripts. Choose another output suffix.`,
+    );
+  }
   if (new Set(suffixes).size < suffixes.length) {
     const dup = suffixes.find((s, i) => suffixes.indexOf(s) !== i);
     throw new Error(

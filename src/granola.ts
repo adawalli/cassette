@@ -1,0 +1,207 @@
+import { createHash } from "node:crypto";
+import { readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import {
+  createGranolaClient,
+  GranolaHttpError,
+  noteIdSchema,
+  type GranolaClient,
+  type GranolaNote,
+} from "./granola-api";
+import { archivePath, GRANOLA_FORMAT } from "./granola-transcript";
+import { logger } from "./logger";
+import { errorMessage, exists, isEnoent, writeAtomic } from "./paths";
+import type { AsyncHandle, ResolvedTranscriberConfig } from "./schemas";
+
+const DAY = 86_400_000;
+const timestamp = z.number().int().nonnegative();
+const savedState = z.object({
+  since: timestamp,
+  lastSync: timestamp.optional(),
+  lastFullScan: timestamp.optional(),
+  notes: z.record(
+    noteIdSchema,
+    z.union([
+      z.literal("done"),
+      z.literal("old"),
+      z.object({
+        file: z.string().regex(/^\d{4}[/\\]\d\d-\d\d[/\\][\p{L}\p{M}\p{N} ._-]+\.granola\.json$/u),
+      }),
+    ]),
+  ),
+});
+type State = z.infer<typeof savedState>;
+
+export type GranolaDeps = {
+  client?: GranolaClient;
+  now?: () => number;
+  stateDir?: string;
+};
+export type GranolaJob = { id: string; complete: () => Promise<void> };
+type Enqueue = (file: string, job: GranolaJob) => void;
+
+async function loadState(file: string, now: number): Promise<State> {
+  try {
+    return savedState.parse(JSON.parse(await readFile(file, "utf8")));
+  } catch (error) {
+    if (!isEnoent(error)) throw new Error(`Cannot read Granola sync state: ${file}`);
+    // Fix the first import boundary even if the very first request fails.
+    const initial = { since: now - 7 * DAY, notes: {} };
+    await writeAtomic(file, JSON.stringify(initial));
+    return initial;
+  }
+}
+
+export async function createGranolaSync(
+  config: ResolvedTranscriberConfig,
+  enqueue: Enqueue,
+  deps: GranolaDeps = {},
+) {
+  if (!config.granola) throw new Error("Missing Granola configuration");
+  const { owner_email: owner } = config.granola;
+  const client = deps.client ?? createGranolaClient();
+  const now = deps.now ?? Date.now;
+  const root = config.watch.root_dir;
+  const key = createHash("sha256")
+    .update(await realpath(root))
+    .update("\0")
+    .update(owner)
+    .digest("hex");
+  const dir =
+    deps.stateDir ??
+    path.join(
+      process.env.XDG_STATE_HOME || path.join(homedir(), ".local", "state"),
+      "cassette",
+      "granola",
+    );
+  const file = path.join(dir, key + ".state");
+  const state = await loadState(file, now());
+
+  // Polling and serial LLM processing can finish in either order. Never let an
+  // earlier snapshot replace a newer one, even if a previous write failed.
+  let writing = Promise.resolve();
+  function save() {
+    const result = writing.then(() => writeAtomic(file, JSON.stringify(state)));
+    writing = result.catch(() => {});
+    return result;
+  }
+
+  function schedule(id: string, source: string) {
+    enqueue(source, {
+      id,
+      complete: async () => {
+        state.notes[id] = "done";
+        await save();
+      },
+    });
+  }
+
+  async function recover() {
+    for (const [id, entry] of Object.entries(state.notes)) {
+      if (typeof entry === "string") continue;
+      const source = path.join(root, entry.file);
+      if (await exists(source)) schedule(id, source);
+      else {
+        // A crash between reserving the name and publishing the source.
+        delete state.notes[id];
+        state.lastFullScan = undefined;
+      }
+    }
+  }
+
+  function owned(note: GranolaNote) {
+    return !note.deleted_at && note.owner?.email?.trim().toLowerCase() === owner;
+  }
+
+  async function importNote(id: string, signal: AbortSignal) {
+    const note = await client.getNote(id, signal);
+    if (note.id !== id || !owned(note)) return;
+    const when = new Date(note.calendar_event?.scheduled_start_time ?? note.created_at);
+    if (when.getTime() < state.since) {
+      state.notes[id] = "old";
+      return;
+    }
+
+    const transcript = await client.getTranscript(id, signal);
+    if (!transcript.some((item) => item.text.trim()))
+      throw new Error("Granola transcript is empty");
+    signal.throwIfAborted();
+    const relative = await archivePath(config, when, note.title, id);
+    const source = path.join(root, relative);
+    // Make the recovery path durable before a watcher or restart can see the file.
+    state.notes[id] = { file: relative };
+    try {
+      await save();
+      await writeAtomic(
+        source,
+        JSON.stringify({ format: GRANOLA_FORMAT, note_id: id, transcript }),
+      );
+    } catch (error) {
+      delete state.notes[id];
+      throw error;
+    }
+    if (!signal.aborted) schedule(id, source);
+  }
+
+  async function poll(signal: AbortSignal) {
+    const started = now();
+    // List filters use note timestamps, not the scheduled meeting date. A note
+    // created in advance or summarized late may have an older timestamp.
+    const full = state.lastFullScan === undefined || started - state.lastFullScan >= DAY;
+    const after = full || !state.lastSync ? undefined : state.lastSync - 60_000;
+    let incomplete = false;
+    for await (const note of client.listNotes(after, signal)) {
+      signal.throwIfAborted();
+      if (!owned(note) || state.notes[note.id]) continue;
+      try {
+        await importNote(note.id, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof GranolaHttpError && [401, 403, 429].includes(error.status))
+          throw error;
+        // Keep the old checkpoint, but don't let one unavailable transcript
+        // prevent other meetings from being imported.
+        incomplete = true;
+        logger.warn(`[granola] will retry ${note.id}: ${errorMessage(error)}`);
+      }
+    }
+    signal.throwIfAborted();
+    if (!incomplete) {
+      state.lastSync = started;
+      if (full) state.lastFullScan = started;
+    }
+    await save();
+  }
+
+  return { recover, poll };
+}
+
+export function startGranolaPolling(
+  sync: Awaited<ReturnType<typeof createGranolaSync>>,
+  interval: number,
+): AsyncHandle {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  async function run() {
+    try {
+      await sync.poll(signal);
+    } catch (error) {
+      if (!signal.aborted) logger.error(`[granola] sync failed: ${errorMessage(error)}`);
+    }
+    if (!signal.aborted)
+      timer = setTimeout(() => {
+        current = run();
+      }, interval);
+  }
+  let current = run();
+  return {
+    stop: () => {
+      controller.abort();
+      clearTimeout(timer);
+    },
+    onIdle: () => current,
+  };
+}

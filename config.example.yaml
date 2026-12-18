@@ -23,6 +23,11 @@ watch:
   exclude_glob:
     - "**/_failed/**"
 
+# Optional Granola imports in watch mode. Set GRANOLA_API_KEY in the environment.
+# granola:
+#   owner_email: you@example.com
+#   poll_interval_ms: 300000
+
 output:
   markdown_suffix: ".md"
   overwrite: false
@@ -45,8 +50,7 @@ llm:
   retries: 5
   retry_delay_ms: 5000
 
-# transcript settings are only used for JSON files.
-# VTT files are parsed natively and ignore this section.
+# These settings apply to ordinary JSON files. Granola and VTT have their own parsers.
 transcript:
   path: "$[*]"
   speaker_field: "speaker"

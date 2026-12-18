@@ -1,6 +1,6 @@
 import path from "node:path";
 import picomatch from "picomatch";
-import { normalizeForGlob, SUPPORTED_EXTENSIONS } from "./paths";
+import { GRANOLA_SUFFIX, normalizeForGlob, SUPPORTED_EXTENSIONS } from "./paths";
 import type { TranscriberConfig } from "./schemas";
 
 type GlobFilterOptions = {
@@ -41,6 +41,8 @@ export function createFileFilter(config: TranscriberConfig): (filePath: string) 
     includeGlob: config.watch.include_glob,
     excludeGlobs: config.watch.exclude_glob,
     extraCheck: (normalized) => {
+      // The poller queues and recovers its own archives by note ID.
+      if (config.granola && normalized.endsWith(GRANOLA_SUFFIX)) return false;
       const ext = path.extname(normalized).toLowerCase();
       if (!SUPPORTED_EXTENSIONS.has(ext)) {
         return false;

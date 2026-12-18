@@ -5,7 +5,7 @@
 
 <img src="scorecard.png" width="100%">
 
-Automatically watches a meeting transcript directory for JSON and VTT files, sends transcript content to an OpenAI-compatible endpoint, and writes cleaned Markdown next to each input file.
+Cassette watches a directory for JSON and VTT transcripts and can [import meetings from Granola](#granola). It sends transcript content to your configured OpenAI-compatible endpoint and writes Markdown next to each input file.
 
 ## Flow
 
@@ -14,6 +14,7 @@ sequenceDiagram
     participant CLI as index.ts (CLI)
     participant Svc as service.ts
     participant Watcher as watcher.ts
+    participant Granola as Granola API (optional)
     participant Queue as SerialQueue
     participant Proc as processor.ts
     participant Extract as extract.ts / vtt-extract.ts
@@ -30,6 +31,11 @@ sequenceDiagram
 
     Note over Svc: Watch phase (watch mode only)
     Svc->>Watcher: start fs.watch(root_dir)
+    opt Granola configured
+        Svc->>Granola: poll for owned notes and fetch transcript pages
+        Svc->>FS: save complete .granola.json
+        Svc->>Queue: enqueue once per note ID
+    end
     Watcher-->>Svc: new/changed .json/.vtt detected
     Svc->>Queue: enqueue file (deduplicated)
 
@@ -39,7 +45,7 @@ sequenceDiagram
     Proc->>Proc: poll until file size+mtime stable
     Proc->>FS: read input file (JSON or VTT)
     FS-->>Proc: raw content
-    Proc->>Extract: extract segments (JSONPath or VTT parser)
+    Proc->>Extract: extract segments (JSONPath, VTT or Granola)
     Extract-->>Proc: "Speaker: text" lines
     loop for each step (single prompt or chained steps)
         Proc->>LLM: send input + step prompt
@@ -94,8 +100,7 @@ output:
   # copy_filename: "{{date}} {{title}}"  # optional template for copied filenames
   # stem_strip: "_[a-f0-9]{4,8}$"       # regex to clean unwanted suffixes from {{stem}}
 
-# The whole transcript block is optional and only used for JSON files.
-# VTT files are parsed natively and ignore it.
+# These settings apply to ordinary JSON files. Granola and VTT have their own parsers.
 transcript:
   path: "$[*]" # MacWhisper exports a root-level array
   speaker_field: speaker
@@ -172,6 +177,40 @@ Each step accepts:
 - `notify` (optional) - also fire the `on_complete` hook for this step's output
 
 You must use either `prompt:` or `steps:`, not both. Each step must produce a distinct output file, so no two steps may share a suffix (and a step using `.md` collides with the default suffix).
+
+### Granola
+
+With a [Granola personal API key](https://docs.granola.ai/help-center/sharing/integrations/granola-api), Cassette can import meeting transcripts automatically.
+
+1. In Granola, open **Settings → Connectors → Personal API keys**. Create a key with **Personal notes** access. Supply it to the Cassette process as `GRANOLA_API_KEY`. Keep the value out of the config file.
+2. Add this optional block to your existing YAML. Set `owner_email` to the email on your Granola account.
+
+   ```yaml
+   granola:
+     owner_email: you@example.com
+     poll_interval_ms: 300000
+   ```
+
+3. Start `cassette` in watch mode. It checks at startup and every five minutes by default. Omit the block to disable imports. `cassette --once` does not contact Granola.
+
+**Which meetings qualify.** The first sync covers the previous seven days. Later syncs catch up since the last successful check, even after a longer outage. Cassette checks the note owner before fetching transcripts. It skips notes shared by others. A note you own qualifies even if another person scheduled the meeting or you imported the transcript yourself.
+
+Granola's [API](https://docs.granola.ai/api-reference/list-notes) lists notes only after it generates a summary. Cassette rechecks the list daily for late summaries. It checks dates on older notes because you can create a note before a meeting. Only qualifying transcripts go to your LLM. Meetings that never get a summary remain unavailable.
+
+**Local files.** Cassette saves the complete transcript, speaker metadata and timestamps under `watch.root_dir`. Choose a directory suitable for private transcripts. The folder uses the Monday of the meeting week in local time. The date comes from the calendar start when available, otherwise from the note creation time. For example, a two-step workflow could write these files.
+
+```text
+2030/02-04/
+  2030-02-08 Team Sync.granola.json
+  2030-02-08 Team Sync.clean.md
+  2030-02-08 Team Sync.summary.md
+```
+
+Cassette manages `.granola.json` files separately from ordinary file globs and JSONPath settings. It uses the note ID to distinguish filename collisions. The same serial queue, prompts, output copies and completion hooks apply to these imports.
+
+**Recovery.** Cassette tracks progress by account, watch directory and note ID under `$XDG_STATE_HOME/cassette/granola` (default `~/.local/state/cassette/granola`). Preserve that state across restarts. A successful import stays complete even with `output.overwrite: true`. Later edits or resumed transcription do not update the saved transcript or Markdown.
+
+Temporary API errors leave ordinary file processing available. If an LLM call fails, watch mode pauses intake. Fix the cause and restart Cassette to resume unfinished steps from the saved JSON.
 
 ### Intake
 
