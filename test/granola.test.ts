@@ -96,6 +96,23 @@ async function fixture() {
 }
 
 describe("Granola synchronization", () => {
+  test("a corrected calendar date makes a previously old note eligible after restart", async () => {
+    const f = await fixture();
+    f.notes[0] = note("not_a", -30);
+    await (await f.create()).poll(signal);
+    expect(f.fetched).toEqual([]);
+    f.clock.now += 300_000;
+    f.notes[0]!.updated_at = new Date(f.clock.now).toISOString();
+    const getNote = f.client.getNote;
+    f.client.getNote = async (id, s) => ({
+      ...(await getNote(id, s)),
+      calendar_event: { scheduled_start_time: timestamp(-1) },
+    });
+    await (await f.create()).poll(signal);
+    expect(f.fetched).toEqual(["not_a"]);
+    expect(f.jobs[0]!.file).toEndWith("2030-02-07 Team Sync.granola.json");
+  });
+
   test("checks ownership before download and applies seven days to meeting time, including prepared notes", async () => {
     const f = await fixture();
     f.notes.push(
@@ -298,6 +315,26 @@ describe("Granola synchronization", () => {
 });
 
 describe("Granola in watch mode", () => {
+  test("startup intake creates the watch root before Granola resolves it", async () => {
+    const f = await fixture();
+    const source = await makeTempDir();
+    f.cfg.watch.root_dir = path.join(f.root, "new-root");
+    f.cfg.intake = {
+      source_dir: source,
+      include_glob: "**/*.json",
+      exclude_glob: [],
+      delete_source: false,
+    };
+    await writeFile(
+      path.join(source, "local.json"),
+      JSON.stringify({ segments: ["local intake"] }),
+    );
+    await f.run();
+    expect(f.inputs).toHaveLength(2);
+    expect(f.inputs[0]).toContain("local intake");
+    expect(f.inputs[1]).toContain("Lee: Hello");
+  });
+
   test("an interrupted second page never publishes a partial transcript or reaches the LLM", async () => {
     const f = await fixture();
     const responses = [

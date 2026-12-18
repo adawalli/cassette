@@ -197,6 +197,14 @@ export async function runService(
   };
 
   const configWithIntake = config.intake ? (config as ConfigWithIntake) : null;
+
+  // Intaken files land inside root_dir, so the scan below finds them again. Collect both
+  // before enqueuing: `pending` alone would miss a duplicate whose first run already finished.
+  const startupFiles = new Set(configWithIntake ? await executeIntake(configWithIntake) : []);
+  for (const filePath of await scanInputFiles(config)) {
+    startupFiles.add(filePath);
+  }
+  // Startup intake can create the directory used for Granola's state key.
   const granola = config.granola
     ? await createGranolaSync(config, enqueuePath, deps.granola).catch((error: unknown) => {
         if (!(error instanceof GranolaStateError)) throw error;
@@ -207,12 +215,6 @@ export async function runService(
       })
     : null;
 
-  // Intaken files land inside root_dir, so the scan below finds them again. Collect both
-  // before enqueuing: `pending` alone would miss a duplicate whose first run already finished.
-  const startupFiles = new Set(configWithIntake ? await executeIntake(configWithIntake) : []);
-  for (const filePath of await scanInputFiles(config)) {
-    startupFiles.add(filePath);
-  }
   // Finish reading pending archives before opening any long-lived watchers.
   if (granola) await granola.recover();
   for (const filePath of startupFiles) {
