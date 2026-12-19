@@ -25,14 +25,17 @@ function getTextFromContentPart(part: unknown): string {
   return typeof text === "string" ? text : "";
 }
 
-const finishReasons = new Set([
-  "stop",
+const completeReasons = new Set(["stop", "eos_token", "end_turn", "stop_sequence"]);
+const lengthReasons = new Set([
   "length",
-  "content_filter",
-  "tool_calls",
-  "function_call",
-  "error",
+  "max_tokens",
+  "max_output_tokens",
+  "max_completion_tokens",
 ]);
+
+function safeFinishReason(value: unknown): string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,32}$/.test(value) ? value : "unknown";
+}
 
 function tokenCount(value: unknown): number | string {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : "unknown";
@@ -62,6 +65,13 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
         maxRetries: 0,
       });
 
+      // OpenAI reasoning models reject max_tokens. Compatible gateways may
+      // still require that spelling, even when they support reasoning_effort.
+      const directOpenAI = new URL(llmConfig.base_url).origin === "https://api.openai.com";
+      const budget = directOpenAI
+        ? { max_completion_tokens: llmConfig.max_tokens }
+        : { max_tokens: llmConfig.max_tokens };
+
       const runRequest = async (): Promise<string> => {
         const response = await client.chat.completions.create({
           model: llmConfig.model,
@@ -69,17 +79,16 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
           ...(llmConfig.reasoning_effort == null
             ? {}
             : { reasoning_effort: llmConfig.reasoning_effort }),
-          max_tokens: llmConfig.max_tokens,
+          ...budget,
           messages: [
             { role: "system", content: prompt },
             { role: "user", content: transcriptText },
           ],
         });
 
-        const choice = response.choices[0];
-        const reason =
-          choice && finishReasons.has(choice.finish_reason) ? choice.finish_reason : "unknown";
-        const usage = response.usage;
+        const choice = response?.choices?.[0];
+        const reason = safeFinishReason(choice?.finish_reason);
+        const usage = response?.usage;
         const stats = [
           `finish_reason=${reason}`,
           `prompt_tokens=${tokenCount(usage?.prompt_tokens)}`,
@@ -89,18 +98,35 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
         ].join(" ");
         logger.debug(`[llm] ${stats}`);
 
-        // Even nonempty text can end mid-sentence. Never cache it as a completed step.
-        if (reason === "length") {
+        if (!choice) throw new Error(`LLM response did not include a choice (${stats})`);
+        const normalized = reason.toLowerCase();
+        const missingReason = choice.finish_reason == null;
+        if (
+          lengthReasons.has(normalized) ||
+          (missingReason && usage && usage.completion_tokens >= llmConfig.max_tokens)
+        ) {
           throw new Error(
             `LLM output truncated (${stats}). Check the model's output limit, reasoning effort and cleanup chunk size.`,
           );
         }
-        if (reason !== "stop") throw new Error(`LLM response incomplete (${stats})`);
-        if (choice?.message?.refusal) throw new Error(`LLM returned a refusal (${stats})`);
-        const content = getTextContent(choice?.message?.content);
+        // Some compatible gateways omit the reason on non-streaming replies.
+        // Never interpret an explicit, unfamiliar status as a normal stop.
+        const gatewayOmittedReason = !directOpenAI && missingReason;
+        const message = choice.message;
+        if (
+          (!gatewayOmittedReason && !completeReasons.has(normalized)) ||
+          message?.tool_calls?.length ||
+          message?.function_call
+        ) {
+          throw new Error(`LLM response incomplete (${stats})`);
+        }
+        if (message?.refusal) throw new Error(`LLM returned a refusal (${stats})`);
+        const content = getTextContent(message?.content);
         if (!content) {
           throw new Error(`LLM response did not include text content (${stats})`);
         }
+        if (gatewayOmittedReason)
+          logger.warn(`[llm] Gateway omitted finish_reason. Cannot verify completion (${stats})`);
         return content;
       };
 

@@ -126,7 +126,7 @@ describe("createOpenAILlmClient", () => {
 });
 
 describe("generate - LLM configuration", () => {
-  test("passes model, temperature, and max_tokens to OpenAI SDK", async () => {
+  test("sends the configured budget as max_completion_tokens to OpenAI", async () => {
     const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
     const config = baseLlmConfig({ model: "gpt-4o-mini", temperature: 0.7, max_tokens: 1500 });
 
@@ -135,7 +135,8 @@ describe("generate - LLM configuration", () => {
     expect(createArgs).toHaveLength(1);
     expect(createArgs[0]!.model).toBe("gpt-4o-mini");
     expect(createArgs[0]!.temperature).toBe(0.7);
-    expect(createArgs[0]!.max_tokens).toBe(1500);
+    expect(createArgs[0]!.max_completion_tokens).toBe(1500);
+    expect(createArgs[0]).not.toHaveProperty("max_tokens");
     expect(createArgs[0]).not.toHaveProperty("reasoning_effort");
   });
 
@@ -144,7 +145,25 @@ describe("generate - LLM configuration", () => {
     await client.generate("prompt", "input", baseLlmConfig({ reasoning_effort: "none" }));
     await client.generate("prompt", "input", baseLlmConfig({ reasoning_effort: null }));
     expect(createArgs[0]!.reasoning_effort).toBe("none");
+    expect(createArgs[0]!.max_completion_tokens).toBe(2000);
+    expect(createArgs[0]).not.toHaveProperty("max_tokens");
     expect(createArgs[1]).not.toHaveProperty("reasoning_effort");
+  });
+
+  test("keeps max_tokens on compatible gateways even when reasoning effort is set", async () => {
+    const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    await client.generate(
+      "prompt",
+      "input",
+      baseLlmConfig({
+        base_url: "https://api.openai.com.example.org/v1/",
+        reasoning_effort: "low",
+        max_tokens: 7000,
+      }),
+    );
+    expect(createArgs[0]!.reasoning_effort).toBe("low");
+    expect(createArgs[0]!.max_tokens).toBe(7000);
+    expect(createArgs[0]).not.toHaveProperty("max_completion_tokens");
   });
 
   test("omits temperature when configured as null", async () => {
@@ -153,7 +172,7 @@ describe("generate - LLM configuration", () => {
 
     expect(createArgs).toHaveLength(1);
     expect(createArgs[0]!).not.toHaveProperty("temperature");
-    expect(createArgs[0]!.max_tokens).toBe(2000);
+    expect(createArgs[0]!.max_completion_tokens).toBe(2000);
   });
 
   test("sends system prompt and user message with correct roles", async () => {
@@ -226,6 +245,105 @@ describe("generate - response text extraction", () => {
       expect(createArgs).toHaveLength(1);
     },
   );
+
+  test.each(["eos_token", "end_turn", "stop_sequence", "STOP"])(
+    "accepts nonempty gateway responses with finish_reason=%j",
+    async (finish_reason) => {
+      chatCreateFn = async () => ({
+        choices: [{ message: { content: "complete" }, finish_reason }],
+      });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      const config = baseLlmConfig({ base_url: "https://example.org/v1" });
+      expect(await client.generate("prompt", "input", config)).toBe("complete");
+    },
+  );
+
+  test.each([null, undefined])(
+    "warns when a gateway omits finish_reason (%j)",
+    async (finish_reason) => {
+      const warn = spyOn(logger, "warn").mockImplementation(() => {});
+      try {
+        chatCreateFn = async () => ({
+          choices: [{ message: { content: "complete" }, finish_reason }],
+        });
+        const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+        const config = baseLlmConfig({ base_url: "https://example.org/v1" });
+        expect(await client.generate("prompt", "input", config)).toBe("complete");
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("Cannot verify completion"));
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  test.each([{ tool_calls: [{}] }, { function_call: {} }])(
+    "missing finish_reason cannot hide a tool call %j",
+    async (call) => {
+      chatCreateFn = async () => ({ choices: [{ message: { content: "partial", ...call } }] });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      const config = baseLlmConfig({ base_url: "https://example.org/v1" });
+      await expect(client.generate("prompt", "input", config)).rejects.toThrow(
+        "LLM response incomplete",
+      );
+    },
+  );
+
+  test.each(["max_tokens", "MAX_TOKENS", "SAFETY", "provider_error", "unrecognized"])(
+    "keeps the provider reason %s in the error and rejects partial text",
+    async (finish_reason) => {
+      chatCreateFn = async () => ({
+        choices: [{ message: { content: "partial" }, finish_reason }],
+      });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      const config = baseLlmConfig({ base_url: "https://example.org/v1" });
+      await expect(client.generate("prompt", "input", config)).rejects.toThrow(
+        "finish_reason=" + finish_reason,
+      );
+    },
+  );
+
+  test("a gateway cannot omit the reason and pass off a full token budget as success", async () => {
+    chatCreateFn = async () => ({
+      choices: [{ message: { content: "partial" }, finish_reason: null }],
+      usage: { completion_tokens: 2000 },
+    });
+    const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    const config = baseLlmConfig({ base_url: "https://example.org/v1" });
+    await expect(client.generate("prompt", "input", config)).rejects.toThrow(
+      "LLM output truncated",
+    );
+  });
+
+  test("missing choices produce a safe diagnostic without leaking a proxy error", async () => {
+    chatCreateFn = async () => ({ error: { message: "sensitive error" } });
+    const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    await expect(client.generate("prompt", "input", baseLlmConfig())).rejects.toThrow(
+      "LLM response did not include a choice",
+    );
+    expect(createArgs).toHaveLength(1);
+  });
+
+  test("does not log unsafe finish reasons or token details", async () => {
+    const debug = spyOn(logger, "debug").mockImplementation(() => {});
+    try {
+      chatCreateFn = async () => ({
+        choices: [{ message: { content: "private" }, finish_reason: "stop\nprivate input" }],
+        usage: { prompt_tokens: "private", completion_tokens: -1 },
+      });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      const result = await client
+        .generate("prompt", "input", baseLlmConfig())
+        .catch((e: Error) => e);
+      expect(result).toBeInstanceOf(Error);
+      expect(String(result)).toContain(
+        "finish_reason=unknown prompt_tokens=unknown completion_tokens=unknown",
+      );
+      expect(String(result)).not.toContain("private");
+      expect(debug.mock.calls.flat().join(" ")).not.toContain("private");
+    } finally {
+      debug.mockRestore();
+    }
+  });
 
   test.each(["content_filter", "error", "tool_calls", null, undefined])(
     "rejects an unconfirmed completion with finish_reason=%s",

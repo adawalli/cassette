@@ -112,7 +112,9 @@ prompt: |
 
 For a model that rejects the `temperature` request parameter, set `llm.temperature: null` (or `steps[].llm.temperature: null` for one step). Otherwise, temperature defaults to `0.1`.
 
-Cassette requires a nonempty response with `finish_reason=stop`. It rejects refusals and incomplete responses, including partial text with `finish_reason=length`. An LLM failure preserves the source and completed steps. Watch mode pauses until restart. `--once` exits with an error. Malformed source files still follow the `failure:` settings.
+Cassette accepts nonempty text with a normal finish reason (`stop`, `eos_token`, `end_turn` or `stop_sequence`). It rejects refusals, truncated output and unrecognized finish reasons. Some gateways omit the reason or return `null`. Cassette warns that it cannot verify completion in that case and rejects the text if reported usage reached the configured output limit. Direct OpenAI responses must include a finish reason.
+
+Cassette writes each Markdown step atomically. An LLM failure preserves the source and completed steps. Watch mode pauses until restart. `--once` exits with an error. Malformed source files still follow the `failure:` settings.
 
 When `copy_to` is set, processed files are copied to that directory. The optional `copy_filename` field controls the copied filename using template variables:
 
@@ -184,7 +186,9 @@ You must use either `prompt:` or `steps:`, not both. Each step must produce a di
 
 ### Long transcripts and output limits
 
-If cleanup hits `finish_reason=length`, use `--debug` to compare completion tokens with `llm.max_tokens`. The log also shows prompt and reasoning tokens. Missing counts show as `unknown`. Reasoning can use part of the output budget. On a model that supports disabling it, set `reasoning_effort: none` under `llm:` globally or on a step. Cassette omits this parameter by default. A step can set `reasoning_effort: null` to clear an inherited setting.
+If cleanup hits `finish_reason=length`, use `--debug` to compare completion tokens with `llm.max_tokens`. Cassette sends that budget as `max_completion_tokens` to [OpenAI](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) and as `max_tokens` to other endpoints. The log also shows prompt and reasoning tokens. Missing counts show as `unknown`.
+
+Reasoning can use part of the output budget. On a model that supports disabling it, set `reasoning_effort: none` under `llm:` globally or on a step. Cassette omits this parameter by default. A step can set `reasoning_effort: null` to clear an inherited setting.
 
 For JSON, VTT and Granola, try `chunk_chars: 12000` on the first step in the example above. Use this only for transcript cleanup. Leave meeting-wide metadata and summaries to the next step.
 
