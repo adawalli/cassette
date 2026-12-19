@@ -45,6 +45,7 @@ llm:
   model: "gpt-4o"
   # Set to null for models that reject the temperature request parameter.
   temperature: 0.1
+  # reasoning_effort: none  # only for models that support disabling reasoning
   max_tokens: 12000
   timeout_ms: 120000
   retries: 5
@@ -59,6 +60,7 @@ transcript:
 steps:
   - name: clean
     suffix: ".cleaned.md"
+    # chunk_chars: 12000  # clean long transcripts in parts before summarizing once
     prompt: |
       You are a meeting transcript editor. Clean up this raw transcript:
       1. Fix obvious transcription errors and filler words (um, uh, like, you know)

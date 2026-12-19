@@ -1,5 +1,12 @@
-import { describe, expect, test, mock, beforeEach, afterEach } from "bun:test";
+import { describe, expect, test, mock, beforeEach, afterEach, spyOn } from "bun:test";
+import { readdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { logger } from "../src/logger";
+import { processTranscriptFile } from "../src/processor";
 import type { LlmConfig } from "../src/schemas";
+import { baseConfig, installTempDirCleanup, makeTempDir } from "./helpers";
+
+installTempDirCleanup();
 
 // Capture instances and calls made to the fake OpenAI client
 let createArgs: Record<string, unknown>[] = [];
@@ -129,6 +136,15 @@ describe("generate - LLM configuration", () => {
     expect(createArgs[0]!.model).toBe("gpt-4o-mini");
     expect(createArgs[0]!.temperature).toBe(0.7);
     expect(createArgs[0]!.max_tokens).toBe(1500);
+    expect(createArgs[0]).not.toHaveProperty("reasoning_effort");
+  });
+
+  test("only sends reasoning_effort when explicitly set to a level", async () => {
+    const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    await client.generate("prompt", "input", baseLlmConfig({ reasoning_effort: "none" }));
+    await client.generate("prompt", "input", baseLlmConfig({ reasoning_effort: null }));
+    expect(createArgs[0]!.reasoning_effort).toBe("none");
+    expect(createArgs[1]).not.toHaveProperty("reasoning_effort");
   });
 
   test("omits temperature when configured as null", async () => {
@@ -154,6 +170,110 @@ describe("generate - LLM configuration", () => {
 });
 
 describe("generate - response text extraction", () => {
+  test("a partial Granola completion cannot become a saved step or summary", async () => {
+    const dir = await makeTempDir();
+    const source = "meeting.granola.json";
+    const granolaId = "not_abc";
+    await writeFile(
+      path.join(dir, source),
+      JSON.stringify({
+        format: "cassette/granola-v1",
+        note_id: granolaId,
+        transcript: [{ text: "First. Last." }],
+      }),
+    );
+    const config = baseConfig(dir);
+    config.steps = [
+      { name: "clean", prompt: "Clean", suffix: ".cleaned.md" },
+      { name: "summary", prompt: "Summarize", suffix: ".summary.md" },
+    ];
+    chatCreateFn = async () => ({
+      choices: [{ message: { content: "First." }, finish_reason: "length" }],
+    });
+    const llmClient = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    const result = await processTranscriptFile(path.join(dir, source), config, {
+      llmClient,
+      granolaId,
+    });
+    expect(result).toMatchObject({
+      status: "blocked",
+      failedStep: "clean",
+      errorMessage: expect.stringContaining("finish_reason=length"),
+    });
+    expect(createArgs).toHaveLength(1);
+    expect(await readdir(dir)).toEqual([source]);
+  });
+
+  test.each([
+    { content: "partial text" },
+    { content: [{ text: "partial text" }] },
+    { content: null },
+  ])(
+    "rejects length even with content %j and reports usage without retrying",
+    async ({ content }) => {
+      chatCreateFn = async () => ({
+        choices: [{ message: { content }, finish_reason: "length" }],
+        usage: {
+          prompt_tokens: 3456,
+          completion_tokens: 2000,
+          completion_tokens_details: { reasoning_tokens: 1950 },
+        },
+      });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      await expect(client.generate("prompt", "input", baseLlmConfig())).rejects.toThrow(
+        /finish_reason=length.*prompt_tokens=3456.*completion_tokens=2000.*reasoning_tokens=1950.*max_tokens=2000/,
+      );
+      expect(createArgs).toHaveLength(1);
+    },
+  );
+
+  test.each(["content_filter", "error", "tool_calls", null, undefined])(
+    "rejects an unconfirmed completion with finish_reason=%s",
+    async (finish_reason) => {
+      chatCreateFn = async () => ({
+        choices: [{ message: { content: "partial text" }, finish_reason }],
+      });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      await expect(client.generate("prompt", "input", baseLlmConfig())).rejects.toThrow(
+        "finish_reason=" + (finish_reason ?? "unknown"),
+      );
+    },
+  );
+
+  test("logs usage for completed requests without logging meeting or response content", async () => {
+    const debug = spyOn(logger, "debug").mockImplementation(() => {});
+    try {
+      chatCreateFn = async () => ({
+        choices: [{ message: { content: "private response" }, finish_reason: "stop" }],
+        usage: {
+          prompt_tokens: 40,
+          completion_tokens: 8,
+          completion_tokens_details: { reasoning_tokens: 0 },
+        },
+      });
+      const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+      await client.generate("private prompt", "private input", baseLlmConfig());
+      const logs = debug.mock.calls.flat().join(" ");
+      expect(logs).toContain(
+        "finish_reason=stop prompt_tokens=40 completion_tokens=8 reasoning_tokens=0",
+      );
+      expect(logs).not.toContain("private");
+    } finally {
+      debug.mockRestore();
+    }
+  });
+
+  test("does not expose or save refusal text", async () => {
+    chatCreateFn = async () => ({
+      choices: [{ message: { content: "private", refusal: "private" }, finish_reason: "stop" }],
+    });
+    const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    const result = await client.generate("prompt", "input", baseLlmConfig()).catch((e: Error) => e);
+    expect(result).toBeInstanceOf(Error);
+    expect(String(result)).toContain("refusal");
+    expect(String(result)).not.toContain("private");
+  });
+
   test("extracts string content from standard response", async () => {
     chatCreateFn = () =>
       Promise.resolve({

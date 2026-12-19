@@ -51,8 +51,40 @@ export function extractTranscriptUnits(
   return matches.map((item, index) => toTranscriptUnit(item, index, transcriptConfig));
 }
 
+function speakerPrefix(unit: TranscriptUnit): string {
+  return unit.speaker ? `${unit.speaker}: ` : "";
+}
+
 export function renderTranscript(units: TranscriptUnit[]): string {
-  return units
-    .map((unit) => (unit.speaker ? `${unit.speaker}: ${unit.text}` : unit.text))
-    .join("\n");
+  return units.map((unit) => speakerPrefix(unit) + unit.text).join("\n");
+}
+
+// Pack whole turns first. Only break up a turn if it cannot fit on its own.
+export function splitTranscript(units: TranscriptUnit[], limit: number): string[] {
+  const chunks: string[] = [];
+  let current = "";
+  for (const unit of units) {
+    const prefix = speakerPrefix(unit);
+    const capacity = limit - prefix.length;
+    let remaining = unit.text;
+    if (current && current.length + 1 + prefix.length + remaining.length > limit) {
+      chunks.push(current);
+      current = "";
+    }
+    while (remaining.length > capacity) {
+      let end = capacity;
+      while (end > 0 && !/\s/.test(remaining[end]!)) end--;
+      if (end === 0 && capacity > 0) {
+        // A word without a break. Keep UTF-16 surrogate pairs together.
+        end = capacity;
+        if (/[\uD800-\uDBFF]/.test(remaining[end - 1]!)) end--;
+      }
+      if (end <= 0) throw new Error("chunk_chars is too small for a speaker label and text");
+      chunks.push(prefix + remaining.slice(0, end).trimEnd());
+      remaining = remaining.slice(end).trimStart();
+    }
+    current += (current ? "\n" : "") + prefix + remaining;
+  }
+  if (current) chunks.push(current);
+  return chunks;
 }

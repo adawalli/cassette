@@ -110,7 +110,9 @@ prompt: |
   You are a meeting transcript editor. Clean up this raw transcript...
 ```
 
-For a model that rejects the `temperature` request parameter, set `llm.temperature: null` (or `steps[].llm.temperature: null` for one step). Otherwise, temperature defaults to `0.1`. An LLM failure leaves the source and completed step outputs in place; watch mode pauses processing until restart, while `--once` exits with an error. Malformed transcript files still follow the `failure:` quarantine settings.
+For a model that rejects the `temperature` request parameter, set `llm.temperature: null` (or `steps[].llm.temperature: null` for one step). Otherwise, temperature defaults to `0.1`.
+
+Cassette requires a nonempty response with `finish_reason=stop`. It rejects refusals and incomplete responses, including partial text with `finish_reason=length`. An LLM failure preserves the source and completed steps. Watch mode pauses until restart. `--once` exits with an error. Malformed source files still follow the `failure:` settings.
 
 When `copy_to` is set, processed files are copied to that directory. The optional `copy_filename` field controls the copied filename using template variables:
 
@@ -154,6 +156,7 @@ You can chain multiple LLM calls with `steps:` instead of a single `prompt:`. Ea
 steps:
   - name: clean
     suffix: ".cleaned.md"
+    # chunk_chars: 12000  # optional for long transcripts
     prompt: |
       You are a transcript editor. Clean up this raw transcript...
 
@@ -173,10 +176,23 @@ Each step accepts:
 - `name` (required) - identifies the step in logs and error reports
 - `prompt` (required) - the prompt sent to the LLM along with the current input
 - `suffix` (optional) - output filename suffix; defaults to `output.markdown_suffix`
-- `llm` (optional) - per-step LLM overrides (any field from the top-level `llm:` block)
+- `llm` (optional) - overrides only the specified fields from the top-level `llm:` block
+- `chunk_chars` (optional) - maximum transcript characters per cleanup request, first step only
 - `notify` (optional) - also fire the `on_complete` hook for this step's output
 
 You must use either `prompt:` or `steps:`, not both. Each step must produce a distinct output file, so no two steps may share a suffix (and a step using `.md` collides with the default suffix).
+
+### Long transcripts and output limits
+
+If cleanup hits `finish_reason=length`, use `--debug` to compare completion tokens with `llm.max_tokens`. The log also shows prompt and reasoning tokens. Missing counts show as `unknown`. Reasoning can use part of the output budget. On a model that supports disabling it, set `reasoning_effort: none` under `llm:` globally or on a step. Cassette omits this parameter by default. A step can set `reasoning_effort: null` to clear an inherited setting.
+
+For JSON, VTT and Granola, try `chunk_chars: 12000` on the first step in the example above. Use this only for transcript cleanup. Leave meeting-wide metadata and summaries to the next step.
+
+- Short transcripts use the original prompt and a single call. Larger transcripts are split at speaker turns. An oversized turn keeps its speaker label on each part. The limit counts UTF-16 code units including labels and line breaks, excluding the recording date and prompt.
+- Cassette cleans parts in sequence and writes one Markdown file with a single `date` header after every part succeeds. A failed part stops the step. Restarting retries that step from the beginning.
+- The summary step receives the complete cleaned transcript once. It still needs enough model context for the full input.
+
+Upgrading does not regenerate existing Markdown. If you suspect an earlier output was cut short, check its last lines against the source. Reprocess the affected source in an isolated directory with intake, copies and hooks disabled, then verify both the transcript and summary.
 
 ### Granola
 

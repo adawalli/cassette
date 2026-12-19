@@ -49,14 +49,28 @@ export const FailureConfigSchema = z.object({
   write_error_log: z.boolean().default(true),
 });
 
+// Zod applies field defaults even inside a partial object. Only the global
+// config gets defaults so a step cannot reset the inherited provider or limit.
+const llmFields = {
+  base_url: z.string().url(),
+  model: z.string().min(1),
+  temperature: z.number().min(0).max(2).nullable(),
+  reasoning_effort: z.enum(["none", "minimal", "low", "medium", "high", "xhigh", "max"]).nullable(),
+  max_tokens: z.number().int().positive(),
+  timeout_ms: z.number().int().positive(),
+  retries: z.number().int().min(0),
+  retry_delay_ms: z.number().int().min(0),
+};
+
 export const LlmConfigSchema = z.object({
-  base_url: z.string().url().default("https://api.openai.com/v1/"),
-  model: z.string().min(1).default("gpt-4o"),
-  temperature: z.number().min(0).max(2).nullable().default(0.1),
-  max_tokens: z.number().int().positive().default(12000),
-  timeout_ms: z.number().int().positive().default(120000),
-  retries: z.number().int().min(0).default(5),
-  retry_delay_ms: z.number().int().min(0).default(5000),
+  base_url: llmFields.base_url.default("https://api.openai.com/v1/"),
+  model: llmFields.model.default("gpt-4o"),
+  temperature: llmFields.temperature.default(0.1),
+  reasoning_effort: llmFields.reasoning_effort.optional(),
+  max_tokens: llmFields.max_tokens.default(12000),
+  timeout_ms: llmFields.timeout_ms.default(120000),
+  retries: llmFields.retries.default(5),
+  retry_delay_ms: llmFields.retry_delay_ms.default(5000),
 });
 
 export const TranscriptConfigSchema = z.object({
@@ -74,7 +88,8 @@ export const StepConfigSchema = z.object({
   name: z.string().min(1),
   prompt: z.string().min(1),
   suffix: z.string().min(1).optional(),
-  llm: LlmConfigSchema.partial().optional(),
+  llm: z.object(llmFields).partial().optional(),
+  chunk_chars: z.number().int().positive().optional(),
   notify: z.boolean().optional(),
 });
 
@@ -109,6 +124,9 @@ export const TranscriberConfigSchema = z
   })
   .refine((data) => Boolean(data.prompt) !== Boolean(data.steps), {
     message: "Provide either 'prompt' or 'steps', not both (and not neither)",
+  })
+  .refine((data) => !data.steps?.slice(1).some((step) => step.chunk_chars !== undefined), {
+    message: "Only the first transcript step supports chunk_chars",
   });
 
 export const EnvSchema = z.object({
