@@ -1,4 +1,4 @@
-import { open } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { noteIdSchema, transcriptSchema } from "./granola-api";
@@ -16,14 +16,21 @@ const archive = z.object({
 // Cassette writes the format marker first, so startup can recognize a saved
 // transcript without reading the whole file or waiting for local exports.
 export async function hasArchiveMarker(file: string): Promise<boolean> {
-  const handle = await open(file, "r");
   try {
-    const prefix = Buffer.from(`{"format":"${GRANOLA_FORMAT}",`);
-    const bytes = Buffer.alloc(prefix.length);
-    await handle.read(bytes, 0, bytes.length, 0);
-    return bytes.equals(prefix);
-  } finally {
-    await handle.close();
+    if (!(await stat(file)).isFile()) return false;
+    const handle = await open(file, "r");
+    try {
+      const prefix = Buffer.from(`{"format":"${GRANOLA_FORMAT}",`);
+      const bytes = Buffer.alloc(prefix.length);
+      await handle.read(bytes, 0, bytes.length, 0);
+      return bytes.equals(prefix);
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "EISDIR"].includes((error as NodeJS.ErrnoException).code ?? ""))
+      return false;
+    throw error;
   }
 }
 

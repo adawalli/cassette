@@ -4,7 +4,6 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
-  createGranolaClient,
   GranolaHttpError,
   noteIdSchema,
   type GranolaClient,
@@ -37,11 +36,11 @@ const savedState = z.object({
 type State = z.infer<typeof savedState>;
 
 export type GranolaDeps = {
-  client?: GranolaClient;
+  client: GranolaClient;
   now?: () => number;
   stateDir?: string;
 };
-export type GranolaJob = { id: string; complete: () => Promise<void> };
+export type GranolaJob = { id: string; retry: () => void; complete: () => Promise<void> };
 type Enqueue = (file: string, job: GranolaJob) => void;
 
 export class GranolaStateError extends Error {}
@@ -61,11 +60,11 @@ async function loadState(file: string, now: number): Promise<State> {
 export async function createGranolaSync(
   config: ResolvedTranscriberConfig,
   enqueue: Enqueue,
-  deps: GranolaDeps = {},
+  deps: GranolaDeps,
 ) {
   if (!config.granola) throw new Error("Missing Granola configuration");
   const { owner_email: owner } = config.granola;
-  const client = deps.client ?? createGranolaClient();
+  const { client } = deps;
   const now = deps.now ?? Date.now;
   const root = config.watch.root_dir;
   const key = createHash("sha256")
@@ -86,15 +85,29 @@ export async function createGranolaSync(
   // Polling and serial LLM processing can finish in either order. Never let an
   // earlier snapshot replace a newer one, even if a previous write failed.
   let writing = Promise.resolve();
-  function save() {
-    const result = writing.then(() => writeAtomic(file, JSON.stringify(state)));
+  function save(checkpoint: Pick<State, "lastSync" | "lastFullScan"> = {}) {
+    const result = writing.then(async () => {
+      try {
+        await writeAtomic(file, JSON.stringify({ ...state, ...checkpoint }));
+      } catch (error) {
+        throw new GranolaStateError(`Cannot save Granola sync state: ${errorMessage(error)}`);
+      }
+      // Only a published checkpoint may narrow the next poll.
+      Object.assign(state, checkpoint);
+    });
     writing = result.catch(() => {});
     return result;
   }
 
+  // The saved file entry handles restarts. Only failed jobs need to be
+  // requeued while the service is running, even if the API is offline.
+  const retries = new Map<string, string>();
   function schedule(id: string, source: string) {
     enqueue(source, {
       id,
+      retry: () => {
+        retries.set(id, source);
+      },
       complete: async () => {
         state.notes[id] = "done";
         await save();
@@ -153,11 +166,17 @@ export async function createGranolaSync(
   }
 
   async function poll(signal: AbortSignal) {
+    signal.throwIfAborted();
+    for (const [id, source] of retries) {
+      retries.delete(id);
+      schedule(id, source);
+    }
     const started = now();
     // List filters use note timestamps, not the scheduled meeting date. A note
     // created in advance or summarized late may have an older timestamp.
     const full = state.lastFullScan === undefined || started - state.lastFullScan >= DAY;
     const after = full || !state.lastSync ? undefined : state.lastSync - 60_000;
+    let completed = false;
     try {
       for await (const note of client.listNotes(after, signal)) {
         signal.throwIfAborted();
@@ -166,12 +185,19 @@ export async function createGranolaSync(
         if (entry === "done") continue;
         if (entry && entry !== "old") {
           if ("file" in entry) continue;
-          if ("oldVersion" in entry && entry.oldVersion === note.updated_at) continue;
-          if ("retryVersion" in entry && !full && entry.retryVersion === note.updated_at) continue;
+          if ("oldVersion" in entry && Date.parse(entry.oldVersion) === Date.parse(note.updated_at))
+            continue;
+          if (
+            "retryVersion" in entry &&
+            !full &&
+            Date.parse(entry.retryVersion) === Date.parse(note.updated_at)
+          )
+            continue;
         }
         try {
           await importNote(note.id, signal);
         } catch (error) {
+          if (error instanceof GranolaStateError) throw error;
           signal.throwIfAborted();
           if (error instanceof GranolaHttpError && [401, 403, 429].includes(error.status))
             throw error;
@@ -182,12 +208,13 @@ export async function createGranolaSync(
         }
       }
       signal.throwIfAborted();
-      state.lastSync = started;
-      if (full) state.lastFullScan = started;
+      completed = true;
     } finally {
       // Preserve classifications on cancellation or list failure. Only a
       // complete traversal above can advance the checkpoints.
-      await save();
+      await save(
+        completed ? { lastSync: started, lastFullScan: full ? started : state.lastFullScan } : {},
+      );
     }
   }
 
@@ -205,7 +232,10 @@ export function startGranolaPolling(
     try {
       await sync.poll(signal);
     } catch (error) {
-      if (!signal.aborted) logger.error(`[granola] sync failed: ${errorMessage(error)}`);
+      const cancelled =
+        signal.aborted &&
+        (error === signal.reason || (error instanceof Error && error.name === "AbortError"));
+      if (!cancelled) logger.error(`[granola] sync failed: ${errorMessage(error)}`);
     }
     if (!signal.aborted)
       timer = setTimeout(() => {

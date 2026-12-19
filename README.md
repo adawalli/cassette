@@ -210,7 +210,7 @@ Cassette manages `.granola.json` files separately from ordinary file globs and J
 
 **Recovery.** Cassette tracks progress by account, watch directory and note ID under `$XDG_STATE_HOME/cassette/granola` (default `~/.local/state/cassette/granola`). Preserve that state across restarts. A successful import stays complete even with `output.overwrite: true`. Later edits or resumed transcription do not update the saved transcript or Markdown.
 
-A note with an empty or unavailable transcript is retried when it changes or during the daily scan. If Cassette cannot read its sync state, it pauses Granola imports and continues processing local files. Restore the state and restart Cassette to resume imports.
+Cassette skips malformed entries in a note listing and uses the note creation time if the scheduled start is invalid. A note with an empty or unavailable transcript is retried when it changes or during the daily scan. If processing a saved transcript fails because of a local file error, Cassette retries it from disk on the next poll. If Cassette cannot read its sync state, it pauses Granola imports and continues processing local files. Restore the state and restart Cassette to resume imports.
 
 Output copies and shell hooks are best effort. A crash after the final Markdown write can interrupt either action. Cassette skips those actions on recovery to avoid repeating side effects.
 

@@ -106,7 +106,7 @@ async function copyOutput(
   stem: string,
   copyFilename?: string,
   markdownContent?: string,
-  collisionTag?: string,
+  collision?: { kind: "granola"; tag: string } | { kind: "local"; tag: string; overwrite: boolean },
 ): Promise<void> {
   const destDir = expandTilde(copyTo);
   let destFilename: string;
@@ -126,21 +126,35 @@ async function copyOutput(
     destFilename = `${recordingDate} ${stem}.md`;
   }
 
-  if (collisionTag) {
-    const budget = 255 - Buffer.byteLength(` ${collisionTag}.md`);
-    destFilename = truncateUtf8(path.parse(destFilename).name, budget) + ".md";
+  const exclusive = collision && (collision.kind === "granola" || !collision.overwrite);
+  if (collision) {
+    const budget = 255 - Buffer.byteLength(` ${collision.tag}.md`);
+    let name = truncateUtf8(path.parse(destFilename).name, budget);
+    // A title template can discard the extension retained in the local stem.
+    // Choose the same destination on every run, regardless of file existence.
+    if (collision.kind === "local") {
+      const retainsStem =
+        (!copyFilename || copyFilename.includes("{{stem}}")) &&
+        name.includes(stem) &&
+        stem.endsWith("." + collision.tag);
+      if (!retainsStem) name += " " + collision.tag;
+    }
+    destFilename = name + ".md";
   }
   let destPath = path.join(destDir, destFilename);
   await mkdir(destDir, { recursive: true });
-  if (collisionTag && path.resolve(sourcePath) === path.resolve(destPath)) return;
+  if (collision && path.resolve(sourcePath) === path.resolve(destPath)) return;
   if (await exists(destPath)) {
-    if (collisionTag) {
-      destPath = path.join(destDir, `${path.parse(destFilename).name} ${collisionTag}.md`);
+    if (collision?.kind === "granola") {
+      destPath = path.join(destDir, `${path.parse(destFilename).name} ${collision.tag}.md`);
+    } else if (exclusive) {
+      logger.warn(`copy target already exists, skipping: ${destPath}`);
+      return;
     } else {
       logger.warn(`copy target already exists, overwriting: ${destPath}`);
     }
   }
-  await copyFile(sourcePath, destPath, collisionTag ? constants.COPYFILE_EXCL : 0);
+  await copyFile(sourcePath, destPath, exclusive ? constants.COPYFILE_EXCL : 0);
   logger.info(`copied output: ${destPath}`);
 }
 
@@ -204,20 +218,19 @@ export async function processTranscriptFile(
 
   let currentStepIndex = -1;
   try {
+    if (!deps.granolaId && archiveName && (await hasArchiveMarker(filePath))) {
+      return { status: "skipped", reason: "granola_archive" };
+    }
     if (!(await exists(filePath))) {
       logger.debug(`skipping - source no longer exists: ${filePath}`);
       return { status: "skipped", reason: "source_missing" };
     }
 
-    if (!deps.granolaId && archiveName && (await hasArchiveMarker(filePath))) {
-      return { status: "skipped", reason: "granola_archive" };
-    }
     // A local recording may arrive after the import claimed this stem.
     const sibling = markdownPathFor(filePath, GRANOLA_SUFFIX);
     const localCollision =
       !deps.granolaId &&
       Buffer.byteLength(path.basename(sibling)) <= 255 &&
-      (await exists(sibling)) &&
       (await hasArchiveMarker(sibling));
     const stemPath = deps.granolaId
       ? filePath.slice(0, -GRANOLA_SUFFIX.length)
@@ -230,7 +243,18 @@ export async function processTranscriptFile(
     });
 
     if (!overwrite) {
-      const existChecks = await Promise.all(outputPaths.map((p) => exists(p)));
+      const existChecks = await Promise.all(
+        outputPaths.map(async (p) => {
+          if (!deps.granolaId) return exists(p);
+          try {
+            if (!(await stat(p)).isFile()) throw new Error(`Expected a regular output file: ${p}`);
+            return true;
+          } catch (error) {
+            if (isEnoent(error)) return false;
+            throw error;
+          }
+        }),
+      );
       if (existChecks.every(Boolean)) {
         logger.debug(`skipping - all outputs exist: ${outputPaths.join(", ")}`);
         return { status: "skipped", reason: "markdown_exists" };
@@ -341,7 +365,11 @@ export async function processTranscriptFile(
           stem,
           config.output.copy_filename,
           currentInput,
-          deps.granolaId ?? (localCollision ? path.extname(filePath).slice(1) : undefined),
+          deps.granolaId
+            ? { kind: "granola", tag: deps.granolaId }
+            : localCollision
+              ? { kind: "local", tag: path.extname(filePath).slice(1), overwrite }
+              : undefined,
         );
       } catch (copyErr) {
         logger.warn(

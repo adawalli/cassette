@@ -6,6 +6,7 @@ import {
   type GranolaDeps,
   type GranolaJob,
 } from "./granola";
+import { createGranolaClient } from "./granola-api";
 import { runOnCompleteHook } from "./hooks";
 import { executeIntake, startIntakeWatcher } from "./intake";
 import type { LlmClient } from "./llm";
@@ -23,7 +24,7 @@ import { startRecursiveWatcher } from "./watcher";
 
 type ServiceDeps = {
   llmClient: LlmClient;
-  granola?: GranolaDeps;
+  granola?: Partial<GranolaDeps>;
 };
 
 function logProcessingResult(filePath: string, result: ProcessingResult): void {
@@ -125,6 +126,9 @@ function makeProcessAndLog(
         (result.status === "skipped" && result.reason === "markdown_exists"))
     ) {
       await job.complete();
+    } else if (job && result.status === "failed") {
+      job.retry();
+      logger.warn(`[granola] will retry saved transcript on the next poll: ${filePath}`);
     }
     await fireOnCompleteHooks(filePath, result, config);
     return result;
@@ -196,6 +200,10 @@ export async function runService(
     });
   };
 
+  // Check credentials before intake can move files. Resolve the root after intake.
+  const granolaDeps = config.granola
+    ? { ...deps.granola, client: deps.granola?.client ?? createGranolaClient() }
+    : null;
   const configWithIntake = config.intake ? (config as ConfigWithIntake) : null;
 
   // Intaken files land inside root_dir, so the scan below finds them again. Collect both
@@ -205,8 +213,8 @@ export async function runService(
     startupFiles.add(filePath);
   }
   // Startup intake can create the directory used for Granola's state key.
-  const granola = config.granola
-    ? await createGranolaSync(config, enqueuePath, deps.granola).catch((error: unknown) => {
+  const granola = granolaDeps
+    ? await createGranolaSync(config, enqueuePath, granolaDeps).catch((error: unknown) => {
         if (!(error instanceof GranolaStateError)) throw error;
         logger.error(
           `[granola] ${error.message}. Imports paused. Restore the state and restart Cassette.`,

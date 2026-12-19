@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { logger } from "./logger";
 import { GranolaEnvSchema } from "./schemas";
 
 export const noteIdSchema = z.string().regex(/^not_[a-z0-9]+$/i);
@@ -15,7 +16,7 @@ const noteSchema = z.object({
 const detailSchema = noteSchema.extend({
   title: z.string().nullish(),
   calendar_event: z
-    .object({ scheduled_start_time: z.iso.datetime({ offset: true }).nullish() })
+    .object({ scheduled_start_time: z.iso.datetime({ offset: true }).nullish().catch(null) })
     .nullish(),
 });
 
@@ -34,7 +35,7 @@ export const transcriptSchema = z.array(
 );
 
 const pageSchema = z.object({ hasMore: z.boolean(), cursor: z.string().nullish() });
-const notesPage = pageSchema.extend({ notes: z.array(noteSchema) });
+const notesPage = pageSchema.extend({ notes: z.array(z.unknown()) });
 const transcriptPage = pageSchema.extend({ transcript: transcriptSchema });
 
 export type GranolaNote = z.infer<typeof noteSchema>;
@@ -142,7 +143,13 @@ export function createGranolaClient(
       const query = new URLSearchParams({ page_size: "30" });
       if (updatedAfter !== undefined)
         query.set("updated_after", new Date(updatedAfter).toISOString());
-      for await (const page of pages("", query, notesPage, signal)) yield* page.notes;
+      for await (const page of pages("", query, notesPage, signal)) {
+        for (const row of page.notes) {
+          const parsed = noteSchema.safeParse(row);
+          if (parsed.success) yield parsed.data;
+          else logger.warn("[granola] skipped an invalid note in the listing");
+        }
+      }
     },
     getNote(id, signal) {
       return get(`/${encodeURIComponent(id)}`, new URLSearchParams(), detailSchema, signal);
