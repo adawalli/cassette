@@ -1,6 +1,6 @@
 {
   "name": "@cassette-meetings/cli",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "CLI tool that watches a directory for meeting transcripts and produces clean Markdown summaries using an LLM",
   "type": "module",
   "license": "MIT",
