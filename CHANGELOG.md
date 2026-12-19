@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.1.0](https://github.com/adawalli/cassette/compare/v1.0.1...v1.1.0) (2026-12-19)
+
+
+### Features
+
+* import owned Granola transcripts automatically in watch mode ([82e71a3](https://github.com/adawalli/cassette/commit/82e71a30d783885db223ec58ae249741b8f6e9a6))
+
+
+### Bug Fixes
+
+* initialize Granola after intake and recheck rescheduled notes ([95d3e63](https://github.com/adawalli/cassette/commit/95d3e63f7429d7b5d03c667c3b6ddbbef3774eb6))
+* isolate Granola retries and preserve transcripts across failures ([ef712a1](https://github.com/adawalli/cassette/commit/ef712a1e37759fb8f5331f9677436bdfd2648c98))
+* preserve Granola checkpoints and retry failed local processing ([cd62487](https://github.com/adawalli/cassette/commit/cd62487e73be57470447e8e69f88414db9c20b15))
+* require patched Node.js 26.15.1 for JSON.parse security fix ([#116](https://github.com/adawalli/cassette/issues/116)) ([0a9367b](https://github.com/adawalli/cassette/commit/0a9367b680fc897a5ea1bd7649b41fc356e6beb1))
+
 ## [1.0.1](https://github.com/adawalli/cassette/compare/v1.0.0...v1.0.1) (2026-12-02)
 
 
