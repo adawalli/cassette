@@ -164,6 +164,84 @@ describe("generate - LLM configuration", () => {
     expect(createArgs[0]!.reasoning_effort).toBe("low");
     expect(createArgs[0]!.max_tokens).toBe(7000);
     expect(createArgs[0]).not.toHaveProperty("max_completion_tokens");
+    expect(createArgs[0]).not.toHaveProperty("response_format");
+    expect(createArgs[0]).not.toHaveProperty("provider");
+  });
+
+  test("requires structured output support on OpenRouter for cleanup only", async () => {
+    const dir = await makeTempDir();
+    const source = path.join(dir, "sample.granola.json");
+    const granolaId = "not_abc";
+    await writeFile(
+      source,
+      JSON.stringify({
+        format: "cassette/granola-v1",
+        note_id: granolaId,
+        transcript: [
+          { text: "Hello", speaker: { name: "A" } },
+          { text: "Yes", speaker: { name: "B" } },
+        ],
+      }),
+    );
+    const config = baseConfig(dir);
+    config.llm.base_url = "https://openrouter.ai/api/v1";
+    config.steps = [
+      { name: "clean", prompt: "Clean", suffix: ".clean.md", chunk_chars: 8 },
+      { name: "summary", prompt: "Summarize", suffix: ".summary.md" },
+    ];
+    const outputs = [
+      '{"turns":[{"id":1,"text":"Hello."}]}',
+      '{"turns":[{"id":2,"text":"Yes!"}]}',
+      "Summary",
+    ];
+    chatCreateFn = async () => ({
+      choices: [{ message: { content: outputs.shift() }, finish_reason: "stop" }],
+    });
+    const llmClient = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    const result = await processTranscriptFile(source, config, { llmClient, granolaId });
+    expect(result.status).toBe("success");
+    expect(createArgs).toHaveLength(3);
+    for (const [i, request] of createArgs.slice(0, 2).entries()) {
+      expect(request.provider).toEqual({ require_parameters: true });
+      expect(request.response_format).toMatchObject({
+        type: "json_schema",
+        json_schema: {
+          strict: true,
+          schema: {
+            type: "object",
+            required: ["turns"],
+            additionalProperties: false,
+            properties: {
+              turns: {
+                type: "array",
+                minItems: 1,
+                maxItems: 1,
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["id", "text"],
+                  properties: {
+                    id: { type: "integer", minimum: i + 1, maximum: i + 1 },
+                    text: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+    }
+    expect(createArgs[2]).not.toHaveProperty("response_format");
+    expect(createArgs[2]).not.toHaveProperty("provider");
+  });
+
+  test("does not send OpenRouter routing preferences to OpenAI or other gateways", async () => {
+    const client = createOpenAILlmClient({ OPENAI_API_KEY: "sk-test" });
+    for (const base_url of ["https://api.openai.com/v1/", "https://openrouter.ai.example.org/v1"]) {
+      await client.generate("prompt", "input", baseLlmConfig({ base_url }), { type: "object" });
+      expect(createArgs.at(-1)).not.toHaveProperty("provider");
+      expect(createArgs.at(-1)!.response_format).toMatchObject({ type: "json_schema" });
+    }
   });
 
   test("omits temperature when configured as null", async () => {

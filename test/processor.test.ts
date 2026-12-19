@@ -423,6 +423,10 @@ describe("processTranscriptFile - multi-step chaining", () => {
     };
   }
 
+  function turnResponse(...rows: [number | string, string][]): string {
+    return JSON.stringify({ turns: rows.map(([id, text]) => ({ id, text })) });
+  }
+
   test.each(["json", "vtt", "granola.json"])(
     "cleans %s chunks in order and summarizes one complete transcript",
     async (extension) => {
@@ -454,16 +458,16 @@ describe("processTranscriptFile - multi-step chaining", () => {
           expect(prompt).toContain("clean the transcript");
           expect(prompt).toContain(`part ${calls.length} of 2`);
           expect(await fileExists(stem + ".cleaned.md")).toBe(false);
-          if (calls.length === 1) return '```json\n[[1,"Hello!"]]\n```';
-          return '[[2,"Goodbye!"]]';
+          if (calls.length === 1) return "```json\n" + turnResponse([1, "Hello!"]) + "\n```";
+          return turnResponse([2, "Goodbye!"]);
         },
       };
       const result = await processTranscriptFile(source, config, { llmClient, granolaId });
       expect(result.status).toBe("success");
       const combined = "---\ndate: 2030-01-02\n---\n\nA: Hello!\n\nB: Goodbye!";
       expect(calls).toEqual([
-        'Recording date: 2030-01-02\n\n[[1,"Hello"]]',
-        'Recording date: 2030-01-02\n\n[[2,"Goodbye"]]',
+        "Recording date: 2030-01-02\n\n" + turnResponse([1, "Hello"]),
+        "Recording date: 2030-01-02\n\n" + turnResponse([2, "Goodbye"]),
         combined,
       ]);
       expect(await readFile(stem + ".cleaned.md", "utf8")).toBe(combined);
@@ -483,13 +487,15 @@ describe("processTranscriptFile - multi-step chaining", () => {
     const config = twoStepConfig(dir);
     config.steps[0]!.chunk_chars = 12000;
     const generate = mock()
-      .mockResolvedValueOnce('[[1,"Hello!"],[2,"Hi!"],[3,"He left."]]')
+      .mockResolvedValueOnce(turnResponse([1, "Hello!"], [2, "Hi!"], [3, "He left."]))
       .mockResolvedValueOnce("summary");
     const result = await processTranscriptFile(file, config, { llmClient: { generate } });
     expect(result.status).toBe("success");
     expect(generate).toHaveBeenCalledTimes(2);
     const input = generate.mock.calls[0]![1] as string;
-    expect(JSON.parse(input.split("\n\n")[1]!)).toEqual(segments.map((s, i) => [i + 1, s.text]));
+    expect(JSON.parse(input.split("\n\n")[1]!)).toEqual({
+      turns: segments.map((s, i) => ({ id: i + 1, text: s.text })),
+    });
     expect(generate.mock.calls[1]![1]).toBe(
       "---\ndate: 2030-01-02\n---\n\nLeft: channel: Hello!\n\nRight: Hi!\n\nHe left.",
     );
@@ -520,7 +526,11 @@ describe("processTranscriptFile - multi-step chaining", () => {
     };
     const result = await processTranscriptFile(file, config, { llmClient });
     expect(result.status).toBe("success");
-    expect(inputs).toEqual(['[[1,"One two"]]', '[[2,"three"]]', '[[3,"Four"]]']);
+    expect(inputs).toEqual([
+      turnResponse([1, "One two"]),
+      turnResponse([2, "three"]),
+      turnResponse([3, "Four"]),
+    ]);
     expect(await readFile(path.join(dir, "meeting.cleaned.md"), "utf8")).toEndWith(
       "A: One two\n\nA: three\n\nB: Four",
     );
@@ -528,15 +538,18 @@ describe("processTranscriptFile - multi-step chaining", () => {
 
   test.each([
     ["no IDs", "private response"],
-    ["missing", '[[3,"private response"]]'],
-    ["duplicate", '[[3,"private response"],[3,"duplicate"]]'],
-    ["reordered", '[[4,"private response"],[3,"wrong speaker"]]'],
-    ["unknown", '[[3,"private response"],[9,"unexpected"]]'],
-    ["previous part", '[[1,"private response"],[2,"stale"]]'],
-    ["extra", '[[3,"private response"],[4,"ok"],[5,"extra"]]'],
-    ["blank", '[[3,"private response"],[4," "]]'],
-    ["wrong type", '[[3,"private response"],["4","wrong"]]'],
-    ["trailing field", '[[3,"private response"],[4,"other","label"]]'],
+    ["missing", turnResponse([3, "private response"])],
+    ["duplicate", turnResponse([3, "private response"], [3, "duplicate"])],
+    ["reordered", turnResponse([4, "private response"], [3, "wrong speaker"])],
+    ["unknown", turnResponse([3, "private response"], [9, "unexpected"])],
+    ["previous part", turnResponse([1, "private response"], [2, "stale"])],
+    ["extra", turnResponse([3, "private response"], [4, "ok"], [5, "extra"])],
+    ["blank", turnResponse([3, "private response"], [4, " "])],
+    ["wrong type", turnResponse([3, "private response"], ["4", "wrong"])],
+    [
+      "trailing field",
+      '{"turns":[{"id":3,"text":"private response"},{"id":4,"text":"other","speaker":"wrong"}]}',
+    ],
   ])("blocks %s turn IDs before publishing or summarizing a second part", async (_, reply) => {
     const dir = await makeTempDir();
     const file = path.join(dir, "meeting.json");
@@ -546,7 +559,7 @@ describe("processTranscriptFile - multi-step chaining", () => {
     config.steps[0]!.chunk_chars = 11;
     config.output.copy_to = path.join(dir, "copies");
     const generate = mock()
-      .mockResolvedValueOnce('[[1,"Hi!"],[2,"OK"]]')
+      .mockResolvedValueOnce(turnResponse([1, "Hi!"], [2, "OK"]))
       .mockResolvedValueOnce(reply)
       .mockResolvedValue("summary");
     const result = await processTranscriptFile(file, config, { llmClient: { generate } });
@@ -574,8 +587,8 @@ describe("processTranscriptFile - multi-step chaining", () => {
       const config = twoStepConfig(dir);
       config.steps[0]!.chunk_chars = 6;
       const generate = mock()
-        .mockResolvedValueOnce(JSON.stringify([[1, part]]))
-        .mockResolvedValueOnce('[[2,"D: Final turn"]]')
+        .mockResolvedValueOnce(turnResponse([1, part]))
+        .mockResolvedValueOnce(turnResponse([2, "D: Final turn"]))
         .mockResolvedValueOnce("summary");
       const result = await processTranscriptFile(source, config, { llmClient: { generate } });
       expect(result.status).toBe("success");
@@ -597,7 +610,7 @@ describe("processTranscriptFile - multi-step chaining", () => {
     config.output.copy_to = path.join(dir, "copies");
     const generate = mock(async (_prompt: string, input: string) => {
       if (input.includes("second")) throw new Error("finish_reason=length");
-      return '[[1,"one chunk"]]';
+      return turnResponse([1, "one chunk"]);
     });
     const result = await processTranscriptFile(source, config, { llmClient: { generate } });
     expect(result).toMatchObject({

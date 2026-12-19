@@ -6,7 +6,12 @@ import { sleep } from "./sleep";
 
 export interface LlmClient {
   /** Generates a response from the LLM. Throws on permanent failures (non-retryable API errors, auth failures). */
-  generate(prompt: string, transcriptText: string, llmConfig: LlmConfig): Promise<string>;
+  generate(
+    prompt: string,
+    transcriptText: string,
+    llmConfig: LlmConfig,
+    responseSchema?: Record<string, unknown>,
+  ): Promise<string>;
 }
 
 function getTextContent(content: unknown): string {
@@ -57,7 +62,7 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
   });
 
   return {
-    async generate(prompt: string, transcriptText: string, llmConfig: LlmConfig): Promise<string> {
+    async generate(prompt, transcriptText, llmConfig, responseSchema): Promise<string> {
       const client = new OpenAI({
         apiKey: parsedEnv.OPENAI_API_KEY,
         baseURL: llmConfig.base_url,
@@ -67,7 +72,8 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
 
       // OpenAI reasoning models reject max_tokens. Compatible gateways may
       // still require that spelling, even when they support reasoning_effort.
-      const directOpenAI = new URL(llmConfig.base_url).origin === "https://api.openai.com";
+      const origin = new URL(llmConfig.base_url).origin;
+      const directOpenAI = origin === "https://api.openai.com";
       const budget = directOpenAI
         ? { max_completion_tokens: llmConfig.max_tokens }
         : { max_tokens: llmConfig.max_tokens };
@@ -80,6 +86,18 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
             ? {}
             : { reasoning_effort: llmConfig.reasoning_effort }),
           ...budget,
+          ...(responseSchema
+            ? {
+                response_format: {
+                  type: "json_schema" as const,
+                  json_schema: { name: "transcript_cleanup", strict: true, schema: responseSchema },
+                },
+                // OpenRouter otherwise allows providers to ignore unsupported parameters.
+                ...(origin === "https://openrouter.ai"
+                  ? { provider: { require_parameters: true } }
+                  : {}),
+              }
+            : {}),
           messages: [
             { role: "system", content: prompt },
             { role: "user", content: transcriptText },

@@ -60,7 +60,7 @@ transcript:
 steps:
   - name: clean
     suffix: ".cleaned.md"
-    # chunk_chars: 12000  # keep speaker labels locally and clean dialogue by turn
+    # chunk_chars: 12000  # preserve labels by turn, requires JSON Schema output
     prompt: |
       You are a meeting transcript editor. Clean up this raw transcript:
       1. Fix obvious transcription errors and filler words (um, uh, like, you know)

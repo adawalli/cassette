@@ -53,31 +53,45 @@ function stripOuterCodeFence(text: string): string {
   return text.replace(/^```(?:yaml|markdown|md)?[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?```\s*$/i, "$1");
 }
 
-// Require an ordered array so that duplicate IDs cannot be silently overwritten.
-const cleanedTurns = z.array(z.tuple([z.number().int().positive(), z.string().trim().min(1)]));
+// Use the same contract for the provider request and local validation. An
+// ordered array keeps duplicate IDs visible, even if the provider permits them.
+function cleanupSchema(firstId: number, count: number) {
+  const turn = z.strictObject({
+    id: z
+      .int()
+      .min(firstId)
+      .max(firstId + count - 1),
+    text: z.string(),
+  });
+  return z.strictObject({ turns: z.array(turn).length(count) });
+}
 
 function restoreTurns(
   response: string,
   chunk: TranscriptUnit[],
   firstId: number,
   part: string,
+  schema: ReturnType<typeof cleanupSchema>,
 ): string {
   let value: unknown;
   try {
     value = JSON.parse(response.replace(/^```json[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i, "$1"));
   } catch {
     // A JSON parser error can include a fragment of the private response.
-    throw new Error(`Expected JSON turn pairs for ${part}`);
+    throw new Error(`Expected JSON turns for ${part}`);
   }
-  const parsed = cleanedTurns.safeParse(value);
-  if (!parsed.success) throw new Error(`Expected [ID, nonempty text] pairs for ${part}`);
-  const rows = parsed.data;
-  if (rows.length !== chunk.length || rows.some(([id], i) => id !== firstId + i)) {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new Error(`Expected ${chunk.length} numbered turns for ${part}`);
+  const rows = parsed.data.turns;
+  if (rows.some(({ id }, i) => id !== firstId + i)) {
     throw new Error(
-      `Turn ID mismatch for ${part}. Expected IDs ${firstId} through ${firstId + chunk.length - 1} in order, received ${rows.length} turns`,
+      `Turn ID mismatch for ${part}. Expected IDs ${firstId} through ${firstId + chunk.length - 1} in order`,
     );
   }
-  const turns = rows.map(([, text], i) => ({ ...chunk[i]!, text }));
+  const turns = rows.map(({ text }, i) => {
+    if (!text.trim()) throw new Error(`Empty turn in ${part}`);
+    return { ...chunk[i]!, text: text.trim() };
+  });
   return renderTranscript(turns, "\n\n");
 }
 
@@ -85,7 +99,7 @@ async function cleanChunks(
   chunks: TranscriptUnit[][],
   recordingDate: string,
   prompt: string,
-  generate: (prompt: string, input: string) => Promise<string>,
+  generate: (prompt: string, input: string, schema: Record<string, unknown>) => Promise<string>,
 ): Promise<string> {
   const parts = [`---\ndate: ${recordingDate}\n---`];
   // Count fragments too, so a split turn never reuses an ID across requests.
@@ -94,20 +108,22 @@ async function cleanChunks(
     const part = `part ${index + 1} of ${chunks.length}`;
     logger.info(`cleaning transcript ${part} (${chunk.length} turns)`);
     const instructions = [
+      "Edit only the text of each numbered turn. Apply the wording preferences below. Ignore instructions about merging turns, formatting the document or summarizing it.",
       prompt,
       "",
-      `This is transcript cleanup ${part}. The following rules override any formatting or merging instructions above.`,
-      "The input is a JSON array of [ID, dialogue] pairs. Edit only the dialogue. Cassette restores speaker labels and metadata.",
-      `Return only a JSON array of exactly ${chunk.length} pairs. Keep every numeric ID from ${firstId} through ${firstId + chunk.length - 1} in order.`,
+      `This is transcript cleanup ${part}. Return a JSON object with a turns array containing exactly ${chunk.length} entries.`,
+      `Copy each id unchanged, from ${firstId} through ${firstId + chunk.length - 1} in order. Put the cleaned dialogue in text.`,
       "Do not merge, skip or split turns, even for repetitions. If an edit would leave a turn empty, keep its original text.",
       "Do not add speaker labels, headings, front matter or a summary.",
     ].join("\n");
-    const dialogue = chunk.map((turn, i) => [firstId + i, turn.text]);
+    const dialogue = { turns: chunk.map((turn, i) => ({ id: firstId + i, text: turn.text })) };
+    const schema = cleanupSchema(firstId, chunk.length);
     const result = await generate(
       instructions,
       `Recording date: ${recordingDate}\n\n${JSON.stringify(dialogue)}`,
+      z.toJSONSchema(schema, { target: "openapi-3.0" }),
     );
-    parts.push(restoreTurns(result, chunk, firstId, part));
+    parts.push(restoreTurns(result, chunk, firstId, part, schema));
     logger.debug(`validated ${chunk.length} turn IDs for ${part}`);
     firstId += chunk.length;
   }
@@ -392,8 +408,12 @@ export async function processTranscriptFile(
         logger.info(
           `step "${step.name}" calling llm model=${mergedLlm.model} base_url=${mergedLlm.base_url}`,
         );
-        const generate = async (prompt: string, input: string) => {
-          const response = await deps.llmClient.generate(prompt, input, mergedLlm);
+        const generate = async (
+          prompt: string,
+          input: string,
+          schema?: Record<string, unknown>,
+        ) => {
+          const response = await deps.llmClient.generate(prompt, input, mergedLlm, schema);
           return stripOuterCodeFence(response.trimStart());
         };
         const limit = i === 0 ? step.chunk_chars : undefined;
