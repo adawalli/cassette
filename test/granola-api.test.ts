@@ -48,6 +48,30 @@ describe("Granola configuration", () => {
 });
 
 describe("Granola API", () => {
+  test("invalid note rows do not hide valid notes or later pages", async () => {
+    const pages = [
+      {
+        notes: [{ ...note, id: "not_ab-12" }, note, { ...note, created_at: "invalid" }],
+        hasMore: true,
+        cursor: "next",
+      },
+      { notes: [{ ...note, id: "not_B" }], hasMore: false },
+    ];
+    const client = createGranolaClient(env, async () => Response.json(pages.shift()));
+    const ids = [];
+    for await (const row of client.listNotes(undefined, signal)) ids.push(row.id);
+    expect(ids).toEqual(["not_A", "not_B"]);
+  });
+  test("invalid calendar times leave the creation timestamp available", async () => {
+    for (const value of ["2030-02-08", "2030-02-08T12:00:00", "unknown"]) {
+      const client = createGranolaClient(env, async () =>
+        Response.json({ ...note, calendar_event: { scheduled_start_time: value } }),
+      );
+      const detail = await client.getNote(note.id, signal);
+      expect(detail.calendar_event?.scheduled_start_time ?? detail.created_at).toBe(born);
+    }
+  });
+
   test("uses the official host and follows both cursors without losing the date filter or speaker data", async () => {
     const first = { speaker: { name: "Lee", source: "speaker" }, text: "Hi", start_time: born };
     const second = { speaker: { attribution: "me" }, text: "Hello" };

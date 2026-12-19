@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, spyOn } from "bun:test";
 import { mkdir, rename, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,7 +9,8 @@ import {
   type GranolaClient,
   type GranolaNote,
 } from "../src/granola-api";
-import { archivePath } from "../src/granola-transcript";
+import { archivePath, hasArchiveMarker } from "../src/granola-transcript";
+import { logger } from "../src/logger";
 import type { LlmClient } from "../src/llm";
 import { runBackfill, runService, scanInputFiles } from "../src/service";
 import { baseConfig, fileExists, installTempDirCleanup, makeTempDir } from "./helpers";
@@ -96,6 +97,161 @@ async function fixture() {
 }
 
 describe("Granola synchronization", () => {
+  test("a failed archive resumes from disk on a later poll without restarting", async () => {
+    const f = await fixture();
+    f.cfg.granola.poll_interval_ms = 50;
+    f.cfg.steps = [
+      { name: "one", prompt: "one", suffix: ".clean.md" },
+      { name: "two", prompt: "two", suffix: ".summary.md" },
+    ];
+    const stem = path.join(f.root, "2030/02-04/2030-02-07 Team Sync");
+    const output = stem + ".summary.md";
+    const llmClient: LlmClient = {
+      async generate(prompt, input) {
+        if (prompt === "two" && f.inputs.length === 1) await mkdir(output);
+        return f.llmClient.generate(prompt, input, f.cfg.llm);
+      },
+    };
+    const service = await runService(f.cfg, { llmClient, granola: f.deps });
+    try {
+      await service.onIdle();
+      expect(f.inputs).toHaveLength(2);
+      // Allow another poll while the directory is still blocking the write.
+      while (f.lists.length < 2) await delay(10);
+      await service.onIdle();
+      await rename(output, output + ".obstruction");
+      while (f.inputs.length < 3) await delay(10);
+      await service.onIdle();
+      expect(f.inputs.slice(1)).toEqual(["Step 1", "Step 1"]);
+      expect(await readFile(output, "utf8")).toBe("Step 3");
+      expect(f.fetched).toEqual(["not_a"]);
+    } finally {
+      service.stop();
+      await service.onIdle();
+    }
+  });
+
+  test("a missing marker or directory cannot quarantine a local input", async () => {
+    const f = await fixture();
+    const sibling = path.join(f.root, "local.granola.json");
+    await expect(hasArchiveMarker(sibling)).resolves.toBe(false);
+    await mkdir(sibling);
+    const local = path.join(f.root, "local.json");
+    await writeFile(local, JSON.stringify({ segments: ["local"] }));
+    await runBackfill(f.cfg, { llmClient: f.llmClient });
+    expect(f.inputs[0]).toContain("local");
+    expect(await fileExists(local)).toBe(true);
+  });
+
+  test("repeat local overwrites update a single copy for each naming mode", async () => {
+    const f = await fixture();
+    const stem = "2030-02-07 Team Sync";
+    await f.run();
+    await writeFile(
+      path.join(f.root, "2030/02-04", stem + ".json"),
+      JSON.stringify({ segments: ["local"] }),
+    );
+    f.cfg.output.overwrite = true;
+    for (const template of [undefined, "same", "same.json"]) {
+      const out = await makeTempDir();
+      f.cfg.output.copy_to = out;
+      f.cfg.output.copy_filename = template;
+      const original = template ?? stem;
+      await writeFile(path.join(out, original + ".md"), "imported");
+      for (let i = 0; i < 2; i++) await runBackfill(f.cfg, { llmClient: f.llmClient });
+      expect(await readdir(out)).toHaveLength(2);
+      expect(await readFile(path.join(out, original + ".md"), "utf8")).toBe("imported");
+      const local = template ? template + " json.md" : stem + ".json.md";
+      expect(await readFile(path.join(out, local), "utf8")).toBe("Step " + f.inputs.length);
+    }
+  });
+
+  test("validates the Granola client before startup intake touches files", async () => {
+    const f = await fixture();
+    const source = await makeTempDir();
+    f.cfg.intake = {
+      source_dir: source,
+      include_glob: "**/*.json",
+      exclude_glob: [],
+      delete_source: true,
+    };
+    const input = path.join(source, "local.json");
+    await writeFile(input, JSON.stringify({ segments: ["local"] }));
+    await expect(
+      runService(f.cfg, {
+        llmClient: f.llmClient,
+        granola: {
+          get client() {
+            return createGranolaClient({});
+          },
+        },
+      }),
+    ).rejects.toThrow("GRANOLA_API_KEY");
+    expect(await fileExists(input)).toBe(true);
+    expect(await readdir(f.root)).toEqual([]);
+  });
+  test("reports non-abort failures during shutdown", async () => {
+    const log = spyOn(logger, "error");
+    try {
+      const handle = startGranolaPolling(
+        {
+          recover: async () => {},
+          poll: async () => {
+            await Promise.resolve();
+            throw new Error("state write failed");
+          },
+        },
+        1000,
+      );
+      handle.stop();
+      await handle.onIdle();
+      expect(log).toHaveBeenCalledWith("[granola] sync failed: state write failed");
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  test("filters uppercase archive suffixes even with broad globs", async () => {
+    const f = await fixture();
+    f.cfg.watch.include_glob = "**/*";
+    await writeFile(path.join(f.root, "saved.GRANOLA.JSON"), "{}");
+    expect(await scanInputFiles(f.cfg)).toEqual([]);
+  });
+
+  test("old notes compare instants across different timestamp formats", async () => {
+    const f = await fixture();
+    f.notes[0] = note("not_old", -30);
+    const get = f.client.getNote;
+    f.client.getNote = async (id, s) => ({
+      ...(await get(id, s)),
+      updated_at: timestamp(-30).replace(".000Z", "+00:00"),
+    });
+    const sync = await f.create();
+    await sync.poll(signal);
+    f.clock.now += DAY;
+    await sync.poll(signal);
+    expect(f.details).toEqual(["not_old"]);
+  });
+
+  test("state write failures abort reservations and leave the previous checkpoint usable", async () => {
+    for (const duringImport of [true, false]) {
+      const f = await fixture();
+      if (duringImport) f.notes.push(note("not_b"));
+      else f.notes.length = 0;
+      const sync = await f.create();
+      const file = path.join(f.deps.stateDir, (await readdir(f.deps.stateDir))[0]!);
+      await rename(file, file + ".original");
+      await mkdir(file);
+      await expect(sync.poll(signal)).rejects.toThrow();
+      expect(f.details).toEqual(duringImport ? ["not_a"] : []);
+      await rename(file, file + ".blocked");
+      await rename(file + ".original", file);
+      await sync.poll(signal);
+      expect(f.lists).toEqual([undefined, undefined]);
+      expect(f.jobs.map((j) => j.job.id)).toEqual(duringImport ? ["not_a", "not_b"] : []);
+    }
+  });
+
   test("a corrected calendar date makes a previously old note eligible after restart", async () => {
     const f = await fixture();
     f.notes[0] = note("not_a", -30);
