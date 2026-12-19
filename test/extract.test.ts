@@ -82,9 +82,9 @@ describe("splitTranscript", () => {
       { index: 1, text: "two" },
       { index: 2, speaker: "B", text: "three" },
     ];
-    expect(splitTranscript(turns, 10)).toEqual(["A: one\ntwo", "B: three"]);
-    expect(splitTranscript(turns, 9)).toEqual(["A: one", "two", "B: three"]);
-    expect(splitTranscript(turns, 19)).toEqual([renderTranscript(turns)]);
+    expect(splitTranscript(turns, 10)).toEqual([turns.slice(0, 2), turns.slice(2)]);
+    expect(splitTranscript(turns, 9)).toEqual(turns.map((t) => [t]));
+    expect(splitTranscript(turns, 19)).toEqual([turns]);
   });
 
   test("repeats the speaker when a long turn spans several chunks", () => {
@@ -96,13 +96,13 @@ describe("splitTranscript", () => {
           { index: 2, text: "end" },
         ],
         12,
-      ),
+      ).map((chunk) => renderTranscript(chunk)),
     ).toEqual(["intro", "A: one two", "A: three", "A: four five", "end"]);
   });
 
   test("splits unbroken text without losing or splitting a Unicode character", () => {
     const text = "abc😀def😀ghi";
-    const chunks = splitTranscript([{ index: 0, text }], 4);
+    const chunks = splitTranscript([{ index: 0, text }], 4).map((chunk) => renderTranscript(chunk));
     expect(chunks).toEqual(["abc", "😀de", "f😀g", "hi"]);
     expect(chunks.join("")).toBe(text);
   });

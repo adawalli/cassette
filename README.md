@@ -179,7 +179,7 @@ Each step accepts:
 - `prompt` (required) - the prompt sent to the LLM along with the current input
 - `suffix` (optional) - output filename suffix; defaults to `output.markdown_suffix`
 - `llm` (optional) - overrides only the specified fields from the top-level `llm:` block
-- `chunk_chars` (optional) - maximum transcript characters per cleanup request, first step only
+- `chunk_chars` (optional) - enable cleanup by turn and limit the source characters in each request, first step only
 - `notify` (optional) - also fire the `on_complete` hook for this step's output
 
 You must use either `prompt:` or `steps:`, not both. Each step must produce a distinct output file, so no two steps may share a suffix (and a step using `.md` collides with the default suffix).
@@ -192,8 +192,10 @@ Reasoning can use part of the output budget. On a model that supports disabling 
 
 For JSON, VTT and Granola, try `chunk_chars: 12000` on the first step in the example above. Use this only for transcript cleanup. Leave meeting-wide metadata and summaries to the next step.
 
-- Short transcripts use the original prompt and a single call. Larger transcripts are split at speaker turns. An oversized turn keeps its speaker label on each part. The limit counts UTF-16 code units including labels and line breaks, excluding the recording date and prompt.
-- Cassette cleans parts in sequence and writes one Markdown file with a single `date` header after every part succeeds. A failed part stops the step. Restarting retries that step from the beginning.
+- With `chunk_chars` set, Cassette keeps the original speaker labels and sends numbered dialogue to the cleanup model. This also applies to meetings that fit in one request. The cleanup prompt controls wording. Cassette controls turn order, labels and Markdown formatting.
+- Cassette splits long transcripts at turn boundaries. Each fragment of an oversized turn gets its own ID and retains the original speaker. The limit counts UTF-16 code units in the rendered source, including labels and line breaks. The prompt, recording date and JSON formatting add request overhead.
+- The model must return one nonempty text per ID in order. A missing, duplicate, reordered or unexpected ID stops processing before Cassette saves the cleanup or starts the summary. Restarting retries that step from the beginning.
+- Cassette cleans parts in sequence and writes one Markdown file with a single `date` header after every part succeeds. Without `chunk_chars`, Cassette uses the original prompt and output format.
 - The summary step receives the complete cleaned transcript once. It still needs enough model context for the full input.
 
 Upgrading does not regenerate existing Markdown. If you suspect an earlier output was cut short, check its last lines against the source. Reprocess the affected source in an isolated directory with intake, copies and hooks disabled, then verify both the transcript and summary.
