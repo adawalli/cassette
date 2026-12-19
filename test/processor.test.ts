@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import path from "node:path";
 import { processTranscriptFile, applyStemStrip } from "../src/processor";
 import type { LlmClient } from "../src/llm";
@@ -454,7 +455,7 @@ describe("processTranscriptFile - multi-step chaining", () => {
           expect(prompt).toContain(`part ${calls.length} of 2`);
           expect(await fileExists(stem + ".cleaned.md")).toBe(false);
           if (calls.length === 1) return "```markdown\nA: Hello!\n```";
-          return "---\ntitle: Extra header\n---\nB: Goodbye!";
+          return "```markdown\n\n---\ntitle: Extra header\n---\nB: Goodbye!\n```";
         },
       };
       const result = await processTranscriptFile(source, config, { llmClient, granolaId });
@@ -467,6 +468,31 @@ describe("processTranscriptFile - multi-step chaining", () => {
       ]);
       expect(await readFile(stem + ".cleaned.md", "utf8")).toBe(combined);
       expect(await readFile(stem + ".summary.md", "utf8")).toBe("complete summary");
+    },
+  );
+
+  test.each([
+    "---\nA: Hi\nB: Hello\n---\nC: Bye",
+    "---\ntitle: Opening\nA: Hi\n---\nB: Goodbye",
+    "---\nOpening remarks\n---\nC: Bye",
+    "---\nA: [unclosed\n---\nC: Bye",
+  ])(
+    "preserves dialogue and ambiguous Markdown between rules in a cleaned part %j",
+    async (part) => {
+      const dir = await makeTempDir();
+      const source = path.join(dir, "meeting.json");
+      await writeFile(source, JSON.stringify({ segments: ["first", "second"] }));
+      const config = twoStepConfig(dir);
+      config.steps[0]!.chunk_chars = 6;
+      const generate = mock()
+        .mockResolvedValueOnce(part)
+        .mockResolvedValueOnce("D: Final turn")
+        .mockResolvedValueOnce("summary");
+      const result = await processTranscriptFile(source, config, { llmClient: { generate } });
+      expect(result.status).toBe("success");
+      const cleaned = await readFile(path.join(dir, "meeting.cleaned.md"), "utf8");
+      expect(cleaned).toEndWith(part + "\n\nD: Final turn");
+      expect(generate.mock.calls[2]![1]).toBe(cleaned);
     },
   );
 
@@ -509,6 +535,36 @@ describe("processTranscriptFile - multi-step chaining", () => {
     expect(await fileExists(path.join(dir, "meeting.cleaned.md"))).toBe(false);
     expect(await fileExists(source)).toBe(true);
   });
+
+  test.each(["clean", "summarize"])(
+    "a failed local %s publish leaves no partial output to reuse",
+    async (failedStep) => {
+      const dir = await makeTempDir();
+      const file = path.join(dir, "meeting.json");
+      await writeFile(file, JSON.stringify({ segments: ["hello"] }));
+      const config = twoStepConfig(dir);
+      config.failure.move_failed = false;
+      if (failedStep === "summarize")
+        await writeFile(path.join(dir, "meeting.cleaned.md"), "previous cleanup");
+      const initial = (await fs.readdir(dir)).sort();
+      const llmClient = { generate: async () => "new output" };
+      const rename = spyOn(fs, "rename").mockRejectedValueOnce(new Error("publish interrupted"));
+      try {
+        const result = await processTranscriptFile(file, config, { llmClient });
+        expect(result).toMatchObject({
+          status: "failed",
+          failedStep,
+          errorMessage: "publish interrupted",
+        });
+        expect((await fs.readdir(dir)).sort()).toEqual(initial);
+      } finally {
+        rename.mockRestore();
+      }
+      const result = await processTranscriptFile(file, config, { llmClient });
+      expect(result.status).toBe("success");
+      expect(await readFile(path.join(dir, "meeting.summary.md"), "utf8")).toBe("new output");
+    },
+  );
 
   test("two-step chain writes both files and feeds first output to second call", async () => {
     const dir = await makeTempDir();
@@ -746,15 +802,18 @@ describe("copy_to failures do not quarantine a successful transcription", () => 
 });
 
 describe("stripOuterCodeFence", () => {
-  test("does not cache a response containing only an empty code fence", async () => {
-    const dir = await makeTempDir();
-    const file = path.join(dir, "meeting.json");
-    await writeFile(file, JSON.stringify({ segments: ["hello"] }));
-    const llmClient = { generate: async () => "```markdown\n  \n```" };
-    const result = await processTranscriptFile(file, baseConfig(dir), { llmClient });
-    expect(result.status).toBe("blocked");
-    expect(await fileExists(path.join(dir, "meeting.md"))).toBe(false);
-  });
+  test.each(["```markdown\n  \n```", "```markdown\n```", "```\r\n```"])(
+    "does not cache an empty code fence %j",
+    async (response) => {
+      const dir = await makeTempDir();
+      const file = path.join(dir, "meeting.json");
+      await writeFile(file, JSON.stringify({ segments: ["hello"] }));
+      const llmClient = { generate: async () => response };
+      const result = await processTranscriptFile(file, baseConfig(dir), { llmClient });
+      expect(result.status).toBe("blocked");
+      expect(await fileExists(path.join(dir, "meeting.md"))).toBe(false);
+    },
+  );
 
   test("strips a fenced markdown block wrapping the whole response", async () => {
     const dir = await makeTempDir();
