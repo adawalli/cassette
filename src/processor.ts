@@ -44,7 +44,40 @@ function formatErrorLog(error: unknown, now: Date): string {
 }
 
 function stripOuterCodeFence(text: string): string {
-  return text.replace(/^```(?:yaml|markdown|md)?\r?\n([\s\S]*?)\r?\n```\s*$/i, "$1");
+  return text.replace(/^```(?:yaml|markdown|md)?[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?```\s*$/i, "$1");
+}
+
+const chunkMetadataKeys = new Set([
+  "title",
+  "date",
+  "tags",
+  "attendees",
+  "participants",
+  "project",
+  "meeting_type",
+  "summary",
+  "source",
+]);
+
+function chunkBody(text: string): string {
+  const trimmed = text.trim();
+  const header = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(trimmed);
+  if (!header) return trimmed;
+
+  // Speaker turns can be valid YAML mappings between Markdown rules.
+  // Only discard a header when every field is recognized as metadata.
+  try {
+    const data: unknown = parseYaml(header[1]!);
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      const keys = Object.keys(data);
+      if (keys.length && keys.every((key) => chunkMetadataKeys.has(key))) {
+        return trimmed.slice(header[0].length).trimStart();
+      }
+    }
+  } catch {
+    // Ambiguous text belongs in the transcript.
+  }
+  return trimmed;
 }
 
 async function cleanChunks(
@@ -61,7 +94,7 @@ async function cleanChunks(
     logger.info(`cleaning transcript ${part} (${chunk.length} chars)`);
     const instructions = `${prompt}\n\nThis is ${part} of a longer transcript. Return only the cleaned speaker turns for this part. Omit YAML front matter, titles and summaries.`;
     const result = await generate(instructions, `Recording date: ${recordingDate}\n\n${chunk}`);
-    const body = result.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+    const body = chunkBody(result);
     if (!body) throw new Error(`LLM returned no transcript for ${part}`);
     parts.push(body);
   }
@@ -367,8 +400,7 @@ export async function processTranscriptFile(
         }
         logger.debug(`step "${step.name}" received output chars: ${stepOutput.length}`);
         // On restart, the presence of a file marks the entire step complete.
-        if (deps.granolaId || limit) await writeAtomic(outPath, stepOutput);
-        else await writeFile(outPath, stepOutput, "utf8");
+        await writeAtomic(outPath, stepOutput);
         logger.debug(`step "${step.name}" wrote output: ${outPath}`);
       }
 
