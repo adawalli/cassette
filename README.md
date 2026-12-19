@@ -190,7 +190,7 @@ If cleanup hits `finish_reason=length`, use `--debug` to compare completion toke
 
 Reasoning can use part of the output budget. On a model that supports disabling it, set `reasoning_effort: none` under `llm:` globally or on a step. Cassette omits this parameter by default. A step can set `reasoning_effort: null` to clear an inherited setting.
 
-For JSON, VTT and Granola, try `chunk_chars: 12000` on the first step in the example above. Use this only for transcript cleanup. Leave meeting-wide metadata and summaries to the next step.
+For JSON, VTT and Granola, try `chunk_chars: 12000` on the first step in the example above. Use this only for transcript cleanup with a model that supports `response_format: json_schema`. On [OpenRouter](https://openrouter.ai/docs/guides/features/structured-outputs), Cassette requests providers that support all cleanup parameters. Leave meeting-wide metadata and summaries to the next step.
 
 - With `chunk_chars` set, Cassette keeps the original speaker labels and sends numbered dialogue to the cleanup model. This also applies to meetings that fit in one request. The cleanup prompt controls wording. Cassette controls turn order, labels and Markdown formatting.
 - Cassette splits long transcripts at turn boundaries. Each fragment of an oversized turn gets its own ID and retains the original speaker. The limit counts UTF-16 code units in the rendered source, including labels and line breaks. The prompt, recording date and JSON formatting add request overhead.
