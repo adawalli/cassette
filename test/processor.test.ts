@@ -422,6 +422,94 @@ describe("processTranscriptFile - multi-step chaining", () => {
     };
   }
 
+  test.each(["json", "vtt", "granola.json"])(
+    "cleans %s chunks in order and summarizes one complete transcript",
+    async (extension) => {
+      const dir = await makeTempDir();
+      const stem = path.join(dir, "2030-01-02 Meeting");
+      const source = stem + "." + extension;
+      const turns = [
+        { speaker: "A", text: "Hello" },
+        { speaker: "B", text: "Goodbye" },
+      ];
+      const granolaId = extension === "granola.json" ? "not_abc" : undefined;
+      const sources = {
+        json: JSON.stringify({ segments: turns }),
+        vtt: "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v A>Hello\n\n00:00:01.000 --> 00:00:02.000\n<v B>Goodbye",
+        "granola.json": JSON.stringify({
+          format: "cassette/granola-v1",
+          note_id: granolaId,
+          transcript: turns.map(({ speaker, text }) => ({ speaker: { name: speaker }, text })),
+        }),
+      };
+      await writeFile(source, sources[extension]);
+      const config = twoStepConfig(dir);
+      config.steps[0]!.chunk_chars = 10;
+      const calls: string[] = [];
+      const llmClient: LlmClient = {
+        async generate(prompt, input) {
+          calls.push(input);
+          if (prompt === "summarize it") return "complete summary";
+          expect(prompt).toContain("clean the transcript");
+          expect(prompt).toContain(`part ${calls.length} of 2`);
+          expect(await fileExists(stem + ".cleaned.md")).toBe(false);
+          if (calls.length === 1) return "```markdown\nA: Hello!\n```";
+          return "---\ntitle: Extra header\n---\nB: Goodbye!";
+        },
+      };
+      const result = await processTranscriptFile(source, config, { llmClient, granolaId });
+      expect(result.status).toBe("success");
+      const combined = "---\ndate: 2030-01-02\n---\n\nA: Hello!\n\nB: Goodbye!";
+      expect(calls).toEqual([
+        "Recording date: 2030-01-02\n\nA: Hello",
+        "Recording date: 2030-01-02\n\nB: Goodbye",
+        combined,
+      ]);
+      expect(await readFile(stem + ".cleaned.md", "utf8")).toBe(combined);
+      expect(await readFile(stem + ".summary.md", "utf8")).toBe("complete summary");
+    },
+  );
+
+  test("a failed chunk preserves existing files even under overwrite and never starts the summary", async () => {
+    const dir = await makeTempDir();
+    const source = path.join(dir, "meeting.json");
+    const cleaned = path.join(dir, "meeting.cleaned.md");
+    await writeFile(source, JSON.stringify({ segments: ["first", "second", "third"] }));
+    await writeFile(cleaned, "prior transcript");
+    const config = twoStepConfig(dir);
+    config.steps[0]!.chunk_chars = 6;
+    config.output.overwrite = true;
+    config.output.copy_to = path.join(dir, "copies");
+    const generate = mock(async (_prompt: string, input: string) => {
+      if (input.endsWith("second")) throw new Error("finish_reason=length");
+      return "one chunk";
+    });
+    const result = await processTranscriptFile(source, config, { llmClient: { generate } });
+    expect(result).toMatchObject({
+      status: "blocked",
+      failedStep: "clean",
+      errorMessage: expect.stringContaining("finish_reason=length"),
+    });
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(await readFile(cleaned, "utf8")).toBe("prior transcript");
+    expect(await fileExists(source)).toBe(true);
+    expect(await fileExists(path.join(dir, "meeting.summary.md"))).toBe(false);
+    expect(await fileExists(config.output.copy_to)).toBe(false);
+  });
+
+  test("blocks an empty cleaned chunk after removing front matter", async () => {
+    const dir = await makeTempDir();
+    const source = path.join(dir, "meeting.json");
+    await writeFile(source, JSON.stringify({ segments: ["first", "second"] }));
+    const config = twoStepConfig(dir);
+    config.steps[0]!.chunk_chars = 6;
+    const llmClient = { generate: async () => "---\ntitle: No transcript\n---" };
+    const result = await processTranscriptFile(source, config, { llmClient });
+    expect(result).toMatchObject({ status: "blocked", failedStep: "clean" });
+    expect(await fileExists(path.join(dir, "meeting.cleaned.md"))).toBe(false);
+    expect(await fileExists(source)).toBe(true);
+  });
+
   test("two-step chain writes both files and feeds first output to second call", async () => {
     const dir = await makeTempDir();
     const jsonPath = path.join(dir, "meeting.json");
@@ -441,7 +529,9 @@ describe("processTranscriptFile - multi-step chaining", () => {
       },
     };
 
-    const result = await processTranscriptFile(jsonPath, twoStepConfig(dir), { llmClient });
+    const config = twoStepConfig(dir);
+    config.steps[0]!.chunk_chars = 8; // exact fit, so keep the original prompt and output
+    const result = await processTranscriptFile(jsonPath, config, { llmClient });
     expect(result.status).toBe("success");
 
     const cleanedPath = path.join(dir, "meeting.cleaned.md");
@@ -656,6 +746,16 @@ describe("copy_to failures do not quarantine a successful transcription", () => 
 });
 
 describe("stripOuterCodeFence", () => {
+  test("does not cache a response containing only an empty code fence", async () => {
+    const dir = await makeTempDir();
+    const file = path.join(dir, "meeting.json");
+    await writeFile(file, JSON.stringify({ segments: ["hello"] }));
+    const llmClient = { generate: async () => "```markdown\n  \n```" };
+    const result = await processTranscriptFile(file, baseConfig(dir), { llmClient });
+    expect(result.status).toBe("blocked");
+    expect(await fileExists(path.join(dir, "meeting.md"))).toBe(false);
+  });
+
   test("strips a fenced markdown block wrapping the whole response", async () => {
     const dir = await makeTempDir();
     const jsonPath = path.join(dir, "meeting.json");

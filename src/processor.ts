@@ -1,7 +1,7 @@
 import { constants, copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { extractTranscriptUnits, renderTranscript } from "./extract";
+import { extractTranscriptUnits, renderTranscript, splitTranscript } from "./extract";
 import { extractGranolaUnits, GRANOLA_FORMAT, hasArchiveMarker } from "./granola-transcript";
 import type { LlmClient } from "./llm";
 import { logger } from "./logger";
@@ -45,6 +45,27 @@ function formatErrorLog(error: unknown, now: Date): string {
 
 function stripOuterCodeFence(text: string): string {
   return text.replace(/^```(?:yaml|markdown|md)?\r?\n([\s\S]*?)\r?\n```\s*$/i, "$1");
+}
+
+async function cleanChunks(
+  chunks: string[],
+  recordingDate: string,
+  prompt: string,
+  generate: (prompt: string, input: string) => Promise<string>,
+): Promise<string> {
+  // Each call sees only part of the meeting. Reserve meeting-wide metadata
+  // and summaries for the next step, which gets the full transcript.
+  const parts = [`---\ndate: ${recordingDate}\n---`];
+  for (const [index, chunk] of chunks.entries()) {
+    const part = `part ${index + 1} of ${chunks.length}`;
+    logger.info(`cleaning transcript ${part} (${chunk.length} chars)`);
+    const instructions = `${prompt}\n\nThis is ${part} of a longer transcript. Return only the cleaned speaker turns for this part. Omit YAML front matter, titles and summaries.`;
+    const result = await generate(instructions, `Recording date: ${recordingDate}\n\n${chunk}`);
+    const body = result.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+    if (!body) throw new Error(`LLM returned no transcript for ${part}`);
+    parts.push(body);
+  }
+  return parts.join("\n\n");
 }
 
 const DATE_PATTERN = /\d{4}-\d{2}-\d{2}/;
@@ -303,7 +324,8 @@ export async function processTranscriptFile(
         ? extractGranolaUnits(json, deps.granolaId)
         : extractTranscriptUnits(json, config.transcript);
     logger.info(`extracted transcript units: ${units.length}`);
-    let currentInput = `Recording date: ${recordingDate}\n\n${renderTranscript(units)}`;
+    const transcript = renderTranscript(units);
+    let currentInput = `Recording date: ${recordingDate}\n\n${transcript}`;
     logger.debug(`rendered transcript chars: ${currentInput.length}`);
 
     const multiStep = steps.length > 1;
@@ -324,16 +346,28 @@ export async function processTranscriptFile(
         logger.info(
           `step "${step.name}" calling llm model=${mergedLlm.model} base_url=${mergedLlm.base_url}`,
         );
-        let generated: string;
+        const generate = async (prompt: string, input: string) => {
+          const response = await deps.llmClient.generate(prompt, input, mergedLlm);
+          return stripOuterCodeFence(response.trimStart());
+        };
+        const limit = i === 0 ? step.chunk_chars : undefined;
         try {
-          generated = await deps.llmClient.generate(step.prompt, currentInput, mergedLlm);
+          stepOutput =
+            limit && transcript.length > limit
+              ? await cleanChunks(
+                  splitTranscript(units, limit),
+                  recordingDate,
+                  step.prompt,
+                  generate,
+                )
+              : await generate(step.prompt, currentInput);
+          if (!stepOutput.trim()) throw new Error("LLM returned an empty step output");
         } catch (error) {
           return { status: "blocked", errorMessage: errorMessage(error), failedStep: step.name };
         }
-        stepOutput = stripOuterCodeFence(generated.trimStart());
         logger.debug(`step "${step.name}" received output chars: ${stepOutput.length}`);
-        // On restart, an existing Granola output marks the entire step complete.
-        if (deps.granolaId) await writeAtomic(outPath, stepOutput);
+        // On restart, the presence of a file marks the entire step complete.
+        if (deps.granolaId || limit) await writeAtomic(outPath, stepOutput);
         else await writeFile(outPath, stepOutput, "utf8");
         logger.debug(`step "${step.name}" wrote output: ${outPath}`);
       }

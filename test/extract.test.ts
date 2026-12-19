@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { extractTranscriptUnits, renderTranscript } from "../src/extract";
+import { extractTranscriptUnits, renderTranscript, splitTranscript } from "../src/extract";
 
 describe("extractTranscriptUnits", () => {
   test("extracts mapped object transcript units", () => {
@@ -72,5 +72,44 @@ describe("renderTranscript", () => {
       { index: 1, text: "No speaker" },
     ]);
     expect(rendered).toBe("Alice: Hello\nNo speaker");
+  });
+});
+
+describe("splitTranscript", () => {
+  test("keeps turns together and includes newlines and labels in the limit", () => {
+    const turns = [
+      { index: 0, speaker: "A", text: "one" },
+      { index: 1, text: "two" },
+      { index: 2, speaker: "B", text: "three" },
+    ];
+    expect(splitTranscript(turns, 10)).toEqual(["A: one\ntwo", "B: three"]);
+    expect(splitTranscript(turns, 9)).toEqual(["A: one", "two", "B: three"]);
+    expect(splitTranscript(turns, 19)).toEqual([renderTranscript(turns)]);
+  });
+
+  test("repeats the speaker when a long turn spans several chunks", () => {
+    expect(
+      splitTranscript(
+        [
+          { index: 0, text: "intro" },
+          { index: 1, speaker: "A", text: "one two three four five" },
+          { index: 2, text: "end" },
+        ],
+        12,
+      ),
+    ).toEqual(["intro", "A: one two", "A: three", "A: four five", "end"]);
+  });
+
+  test("splits unbroken text without losing or splitting a Unicode character", () => {
+    const text = "abc😀def😀ghi";
+    const chunks = splitTranscript([{ index: 0, text }], 4);
+    expect(chunks).toEqual(["abc", "😀de", "f😀g", "hi"]);
+    expect(chunks.join("")).toBe(text);
+  });
+
+  test("reports a limit too small to hold the speaker and one character", () => {
+    const turn = { index: 0, speaker: "Alice", text: "😀" };
+    expect(() => splitTranscript([turn], 6)).toThrow("chunk_chars");
+    expect(() => splitTranscript([turn], 8)).toThrow("chunk_chars");
   });
 });

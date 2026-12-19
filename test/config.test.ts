@@ -186,6 +186,46 @@ describe("loadConfig tilde expansion", () => {
 });
 
 describe("normalizeSteps", () => {
+  test("step overrides retain the configured provider and budget unless explicitly changed", () => {
+    const config = TranscriberConfigSchema.parse({
+      watch: { root_dir: "/tmp/meetings" },
+      llm: {
+        base_url: "https://example.org/v1",
+        model: "custom",
+        max_tokens: 8000,
+        reasoning_effort: "low",
+      },
+      steps: [
+        { name: "clean", prompt: "clean", chunk_chars: 12000, llm: { reasoning_effort: "none" } },
+        {
+          name: "summary",
+          prompt: "summarize",
+          llm: { temperature: null, reasoning_effort: null },
+        },
+      ],
+    });
+    expect(config.llm.reasoning_effort).toBe("low");
+    expect(config.steps![0]!.chunk_chars).toBe(12000);
+    expect(config.steps![0]!.llm).toEqual({ reasoning_effort: "none" });
+    expect(config.steps![1]!.llm).toEqual({ temperature: null, reasoning_effort: null });
+  });
+
+  test("rejects invalid reasoning levels, chunk sizes and chunking downstream steps", () => {
+    const step = { name: "clean", prompt: "clean" };
+    const config = { watch: { root_dir: "/tmp" }, steps: [step] };
+    expect(() =>
+      TranscriberConfigSchema.parse({ ...config, llm: { reasoning_effort: "off" } }),
+    ).toThrow();
+    for (const chunk_chars of [0, -1, 1000.5]) {
+      expect(() =>
+        TranscriberConfigSchema.parse({ ...config, steps: [{ ...step, chunk_chars }] }),
+      ).toThrow();
+    }
+    expect(() =>
+      TranscriberConfigSchema.parse({ ...config, steps: [step, { ...step, chunk_chars: 12000 }] }),
+    ).toThrow("chunk_chars");
+  });
+
   function makeBase() {
     return TranscriberConfigSchema.parse({
       watch: { root_dir: "/tmp/meetings" },

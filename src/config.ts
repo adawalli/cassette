@@ -46,6 +46,7 @@ llm:
   model: "gpt-4o"
   # Set to null for models that reject the temperature request parameter.
   temperature: 0.1
+  # reasoning_effort: none  # only for models that support disabling reasoning
   max_tokens: 12000
   timeout_ms: 120000
   retries: 5

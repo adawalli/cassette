@@ -25,6 +25,19 @@ function getTextFromContentPart(part: unknown): string {
   return typeof text === "string" ? text : "";
 }
 
+const finishReasons = new Set([
+  "stop",
+  "length",
+  "content_filter",
+  "tool_calls",
+  "function_call",
+  "error",
+]);
+
+function tokenCount(value: unknown): number | string {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : "unknown";
+}
+
 function isRetryable(error: unknown): boolean {
   if (error instanceof RateLimitError || error instanceof APIConnectionError) {
     return true;
@@ -53,6 +66,9 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
         const response = await client.chat.completions.create({
           model: llmConfig.model,
           ...(llmConfig.temperature === null ? {} : { temperature: llmConfig.temperature }),
+          ...(llmConfig.reasoning_effort == null
+            ? {}
+            : { reasoning_effort: llmConfig.reasoning_effort }),
           max_tokens: llmConfig.max_tokens,
           messages: [
             { role: "system", content: prompt },
@@ -61,11 +77,29 @@ export function createOpenAILlmClient(env: NodeJS.ProcessEnv = process.env): Llm
         });
 
         const choice = response.choices[0];
+        const reason =
+          choice && finishReasons.has(choice.finish_reason) ? choice.finish_reason : "unknown";
+        const usage = response.usage;
+        const stats = [
+          `finish_reason=${reason}`,
+          `prompt_tokens=${tokenCount(usage?.prompt_tokens)}`,
+          `completion_tokens=${tokenCount(usage?.completion_tokens)}`,
+          `reasoning_tokens=${tokenCount(usage?.completion_tokens_details?.reasoning_tokens)}`,
+          `max_tokens=${llmConfig.max_tokens}`,
+        ].join(" ");
+        logger.debug(`[llm] ${stats}`);
+
+        // Even nonempty text can end mid-sentence. Never cache it as a completed step.
+        if (reason === "length") {
+          throw new Error(
+            `LLM output truncated (${stats}). Check the model's output limit, reasoning effort and cleanup chunk size.`,
+          );
+        }
+        if (reason !== "stop") throw new Error(`LLM response incomplete (${stats})`);
+        if (choice?.message?.refusal) throw new Error(`LLM returned a refusal (${stats})`);
         const content = getTextContent(choice?.message?.content);
         if (!content) {
-          throw new Error(
-            `LLM response did not include text content (finish_reason=${choice?.finish_reason ?? "unknown"}, refusal=${choice?.message?.refusal ?? "none"})`,
-          );
+          throw new Error(`LLM response did not include text content (${stats})`);
         }
         return content;
       };
