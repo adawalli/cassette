@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.2.0](https://github.com/adawalli/cassette/compare/v1.1.0...v1.2.0) (2026-12-19)
+
+
+### Features
+
+* support gateway finish reasons and OpenAI reasoning budgets ([2343c62](https://github.com/adawalli/cassette/commit/2343c6270917118a73521b67bcd144a03ae9a187))
+
+
+### Bug Fixes
+
+* preserve dialogue between Markdown rules and write steps atomically ([8b08f68](https://github.com/adawalli/cassette/commit/8b08f686a84a30adac5db763251407245f31293d))
+* preserve speaker labels by validating cleanup turn IDs ([9fa4915](https://github.com/adawalli/cassette/commit/9fa4915ec7c5d48930e21150aa5e525215b68275))
+* prevent truncated LLM responses from becoming saved transcripts ([8554682](https://github.com/adawalli/cassette/commit/855468255f462ef0c7c78f230a1a8d6aefc53eee))
+* request structured model output for numbered cleanup turns ([d48e0e3](https://github.com/adawalli/cassette/commit/d48e0e3f478366aeb251d9458b98ef54a4edb606))
+
 ## [1.1.0](https://github.com/adawalli/cassette/compare/v1.0.1...v1.1.0) (2026-12-19)
 
 
