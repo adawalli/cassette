@@ -1,6 +1,7 @@
 import { constants, copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import { extractTranscriptUnits, renderTranscript, splitTranscript } from "./extract";
 import { extractGranolaUnits, GRANOLA_FORMAT, hasArchiveMarker } from "./granola-transcript";
 import type { LlmClient } from "./llm";
@@ -19,7 +20,12 @@ import {
 } from "./paths";
 import { waitForStableFile } from "./stable-wait";
 import { extractVttTranscriptUnits } from "./vtt-extract";
-import type { ProcessingResult, ResolvedTranscriberConfig, StepResult } from "./schemas";
+import type {
+  ProcessingResult,
+  ResolvedTranscriberConfig,
+  StepResult,
+  TranscriptUnit,
+} from "./schemas";
 
 type ProcessorDeps = {
   llmClient: LlmClient;
@@ -47,56 +53,63 @@ function stripOuterCodeFence(text: string): string {
   return text.replace(/^```(?:yaml|markdown|md)?[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?```\s*$/i, "$1");
 }
 
-const chunkMetadataKeys = new Set([
-  "title",
-  "date",
-  "tags",
-  "attendees",
-  "participants",
-  "project",
-  "meeting_type",
-  "summary",
-  "source",
-]);
+// Require an ordered array so that duplicate IDs cannot be silently overwritten.
+const cleanedTurns = z.array(z.tuple([z.number().int().positive(), z.string().trim().min(1)]));
 
-function chunkBody(text: string): string {
-  const trimmed = text.trim();
-  const header = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(trimmed);
-  if (!header) return trimmed;
-
-  // Speaker turns can be valid YAML mappings between Markdown rules.
-  // Only discard a header when every field is recognized as metadata.
+function restoreTurns(
+  response: string,
+  chunk: TranscriptUnit[],
+  firstId: number,
+  part: string,
+): string {
+  let value: unknown;
   try {
-    const data: unknown = parseYaml(header[1]!);
-    if (data && typeof data === "object" && !Array.isArray(data)) {
-      const keys = Object.keys(data);
-      if (keys.length && keys.every((key) => chunkMetadataKeys.has(key))) {
-        return trimmed.slice(header[0].length).trimStart();
-      }
-    }
+    value = JSON.parse(response.replace(/^```json[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i, "$1"));
   } catch {
-    // Ambiguous text belongs in the transcript.
+    // A JSON parser error can include a fragment of the private response.
+    throw new Error(`Expected JSON turn pairs for ${part}`);
   }
-  return trimmed;
+  const parsed = cleanedTurns.safeParse(value);
+  if (!parsed.success) throw new Error(`Expected [ID, nonempty text] pairs for ${part}`);
+  const rows = parsed.data;
+  if (rows.length !== chunk.length || rows.some(([id], i) => id !== firstId + i)) {
+    throw new Error(
+      `Turn ID mismatch for ${part}. Expected IDs ${firstId} through ${firstId + chunk.length - 1} in order, received ${rows.length} turns`,
+    );
+  }
+  const turns = rows.map(([, text], i) => ({ ...chunk[i]!, text }));
+  return renderTranscript(turns, "\n\n");
 }
 
 async function cleanChunks(
-  chunks: string[],
+  chunks: TranscriptUnit[][],
   recordingDate: string,
   prompt: string,
   generate: (prompt: string, input: string) => Promise<string>,
 ): Promise<string> {
-  // Each call sees only part of the meeting. Reserve meeting-wide metadata
-  // and summaries for the next step, which gets the full transcript.
   const parts = [`---\ndate: ${recordingDate}\n---`];
+  // Count fragments too, so a split turn never reuses an ID across requests.
+  let firstId = 1;
   for (const [index, chunk] of chunks.entries()) {
     const part = `part ${index + 1} of ${chunks.length}`;
-    logger.info(`cleaning transcript ${part} (${chunk.length} chars)`);
-    const instructions = `${prompt}\n\nThis is ${part} of a longer transcript. Return only the cleaned speaker turns for this part. Omit YAML front matter, titles and summaries.`;
-    const result = await generate(instructions, `Recording date: ${recordingDate}\n\n${chunk}`);
-    const body = chunkBody(result);
-    if (!body) throw new Error(`LLM returned no transcript for ${part}`);
-    parts.push(body);
+    logger.info(`cleaning transcript ${part} (${chunk.length} turns)`);
+    const instructions = [
+      prompt,
+      "",
+      `This is transcript cleanup ${part}. The following rules override any formatting or merging instructions above.`,
+      "The input is a JSON array of [ID, dialogue] pairs. Edit only the dialogue. Cassette restores speaker labels and metadata.",
+      `Return only a JSON array of exactly ${chunk.length} pairs. Keep every numeric ID from ${firstId} through ${firstId + chunk.length - 1} in order.`,
+      "Do not merge, skip or split turns, even for repetitions. If an edit would leave a turn empty, keep its original text.",
+      "Do not add speaker labels, headings, front matter or a summary.",
+    ].join("\n");
+    const dialogue = chunk.map((turn, i) => [firstId + i, turn.text]);
+    const result = await generate(
+      instructions,
+      `Recording date: ${recordingDate}\n\n${JSON.stringify(dialogue)}`,
+    );
+    parts.push(restoreTurns(result, chunk, firstId, part));
+    logger.debug(`validated ${chunk.length} turn IDs for ${part}`);
+    firstId += chunk.length;
   }
   return parts.join("\n\n");
 }
@@ -385,15 +398,9 @@ export async function processTranscriptFile(
         };
         const limit = i === 0 ? step.chunk_chars : undefined;
         try {
-          stepOutput =
-            limit && transcript.length > limit
-              ? await cleanChunks(
-                  splitTranscript(units, limit),
-                  recordingDate,
-                  step.prompt,
-                  generate,
-                )
-              : await generate(step.prompt, currentInput);
+          stepOutput = limit
+            ? await cleanChunks(splitTranscript(units, limit), recordingDate, step.prompt, generate)
+            : await generate(step.prompt, currentInput);
           if (!stepOutput.trim()) throw new Error("LLM returned an empty step output");
         } catch (error) {
           return { status: "blocked", errorMessage: errorMessage(error), failedStep: step.name };

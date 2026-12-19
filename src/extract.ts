@@ -55,21 +55,24 @@ function speakerPrefix(unit: TranscriptUnit): string {
   return unit.speaker ? `${unit.speaker}: ` : "";
 }
 
-export function renderTranscript(units: TranscriptUnit[]): string {
-  return units.map((unit) => speakerPrefix(unit) + unit.text).join("\n");
+export function renderTranscript(units: TranscriptUnit[], separator = "\n"): string {
+  return units.map((unit) => speakerPrefix(unit) + unit.text).join(separator);
 }
 
 // Pack whole turns first. Only break up a turn if it cannot fit on its own.
-export function splitTranscript(units: TranscriptUnit[], limit: number): string[] {
-  const chunks: string[] = [];
-  let current = "";
+// Keep the original speaker with each piece instead of parsing it back from text.
+export function splitTranscript(units: TranscriptUnit[], limit: number): TranscriptUnit[][] {
+  const chunks: TranscriptUnit[][] = [];
+  let current: TranscriptUnit[] = [];
+  let size = 0;
   for (const unit of units) {
     const prefix = speakerPrefix(unit);
     const capacity = limit - prefix.length;
     let remaining = unit.text;
-    if (current && current.length + 1 + prefix.length + remaining.length > limit) {
+    if (size && size + 1 + prefix.length + remaining.length > limit) {
       chunks.push(current);
-      current = "";
+      current = [];
+      size = 0;
     }
     while (remaining.length > capacity) {
       let end = capacity;
@@ -80,11 +83,12 @@ export function splitTranscript(units: TranscriptUnit[], limit: number): string[
         if (/[\uD800-\uDBFF]/.test(remaining[end - 1]!)) end--;
       }
       if (end <= 0) throw new Error("chunk_chars is too small for a speaker label and text");
-      chunks.push(prefix + remaining.slice(0, end).trimEnd());
+      chunks.push([{ ...unit, text: remaining.slice(0, end).trimEnd() }]);
       remaining = remaining.slice(end).trimStart();
     }
-    current += (current ? "\n" : "") + prefix + remaining;
+    size += (size ? 1 : 0) + prefix.length + remaining.length;
+    current.push({ ...unit, text: remaining });
   }
-  if (current) chunks.push(current);
+  if (current.length) chunks.push(current);
   return chunks;
 }
